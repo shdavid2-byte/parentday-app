@@ -15,16 +15,16 @@ const _app = initializeApp(firebaseConfig);
 const _db = getDatabase(_app);
 
 const C = {
-  bg:"#F1FAF6", card:"#FFFFFF", primary:"#0B6E5B", accent:"#16A97A",
-  warm:"#FF7043", muted:"#5F7A70", danger:"#E53935", border:"#CFE6DC",
-  text:"#13241E", light:"#DDF5EB", purple:"#7C4DFF",
+  bg:"#F3F6FE", card:"#FFFFFF", primary:"#1B2A78", accent:"#3B7DEB",
+  warm:"#FF7043", muted:"#5B6486", danger:"#E53935", border:"#D3DAF0",
+  text:"#151B3B", light:"#E4EAFB", purple:"#7C4DFF",
   arrived:"#DDF7E8", arrivedB:"#16A97A",
   cancelled:"#FFE3E3", cancelledB:"#E53935",
   noshow:"#FFEFD6", noshowB:"#FF7043",
   changed:"#E6E9FF", changedB:"#4C5FE0",
   gold:"#F2A100",
 };
-const GRAD="linear-gradient(135deg,#0B6E5B 0%,#16A97A 100%)";
+const GRAD="linear-gradient(135deg,#17205E 0%,#2F5FD0 100%)";
 
 const pad = n => String(n).padStart(2,"0");
 const toMin = t => { const [h,m]=t.split(":").map(Number); return h*60+m; };
@@ -160,7 +160,7 @@ const db = {
   async createSession(d,key){
     const {pub}=splitSession(d);
     await set(ref(_db,`session:${d.sid}`),pub);
-    await set(ref(_db,`private:${d.sid}:${key}`),{students:d.students||[]});
+    await set(ref(_db,`private:${d.sid}:${key}`),{students:d.students||[],...(d.jk?{jk:d.jk}:{})});
   },
   async createHub(h,key){
     await set(ref(_db,`hub:${h.hid}`),{name:h.name,date:h.date,startTime:h.startTime,endTime:h.endTime,duration:h.duration});
@@ -170,6 +170,16 @@ const db = {
     const hashes=[]; for(const st of (d.students||[]).filter(x=>x.inv!==false)) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
     await set(ref(_db,`invite:${d.sid}`),{h:hashes.length?hashes:["-"]});
     await set(ref(_db,`hub:${hid}/teachers/${d.sid}`),{name:d.teacherName,subject:d.subject||"",role:role||"subject",classes:classes&&classes.length?classes:["*"]});
+  },
+  // new students added by the manager after this teacher joined: pull those of the teacher's classes into her list
+  async syncFromHub(hid,jk,sid,current){
+    const [tn,sn]=await Promise.all([get(ref(_db,`hub:${hid}/teachers/${sid}`)),get(ref(_db,`private:${hid}:J:${jk}`))]);
+    if(!tn.exists()||!sn.exists()) return null;
+    const t=tn.val(), all=arr(sn.val().students);
+    const key=x=>String(x.name||"").trim().toLowerCase()+"|"+normClass(x.class);
+    const have=new Set(current.map(key));
+    const add=all.filter(st=>classMatch(t.classes,st.class)&&!have.has(key(st))).map(st=>({id:st.id,name:st.name,class:st.class||"",phone:(st.phones||[])[0]||"",phones:st.phones||[],inv:t.role==="homeroom"}));
+    return add.length?[...current,...add]:null;
   },
   async setInvite(sid,students){
     const hashes=[]; for(const st of (students||[]).filter(x=>x.inv!==false)) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
@@ -240,7 +250,7 @@ const db = {
       if(JSON.stringify(a)===JSON.stringify(b)) return;
       jobs.push(b?set(ref(_db,`book:${sid}:${id}`),b):remove(ref(_db,`book:${sid}:${id}`)));
     });
-    if(JSON.stringify(newD.students||[])!==JSON.stringify(oldD.students||[])) jobs.push(set(ref(_db,`private:${sid}:${key}`),{students:newD.students||[]}));
+    if(JSON.stringify(newD.students||[])!==JSON.stringify(oldD.students||[])) jobs.push(set(ref(_db,`private:${sid}:${key}/students`),newD.students||[]));
     await Promise.all(jobs);
   },
   // Parent books: atomic claim of the slot. Only one parent can win.
@@ -270,6 +280,7 @@ function useLive(sid,key){
   },[sid,ids]);
   let data=null;
   if(pub) data=mergeSession(pub,books,priv?.students);
+  if(data&&priv?.jk) data={...data,jk:priv.jk};
   const ready = pub===null || (pub!==undefined && (!key || priv!==undefined));
   const valid = pub && (!key || priv!==null);   // wrong key => priv null => treated as not found
   return {data:valid?data:null,pub,loading:!ready&&!err,notfound:ready&&!valid,err};
@@ -347,7 +358,7 @@ const printSchedule = (data) => {
     body{font-family:Arial,'Heebo',sans-serif;margin:18px;color:#111}
     h1{font-size:20px;margin:0 0 2px} .sub{color:#555;font-size:13px;margin-bottom:12px}
     table{width:100%;border-collapse:collapse;font-size:13px} th,td{border:1px solid #999;padding:6px 8px;text-align:right;vertical-align:top}
-    th{background:#e6f4ef} tr{page-break-inside:avoid} .br td{background:#f0f0f0;color:#555} .fr td{color:#999} .ph{color:#555;font-size:12px;direction:ltr;unicode-bidi:embed}
+    th{background:#e4eafb} tr{page-break-inside:avoid} .br td{background:#f0f0f0;color:#555} .fr td{color:#999} .ph{color:#555;font-size:12px;direction:ltr;unicode-bidi:embed}
     .ck{white-space:nowrap;font-size:12px} .nt{min-width:130px;height:34px} .ft{margin-top:12px;font-size:11px;color:#777;text-align:center}
   </style></head><body>
     <h1>${esc(data.teacherName)}${data.subject?" · "+esc(data.subject):""}</h1>
@@ -449,7 +460,7 @@ function Welcome({onStart,onHub}){
       <div style={{background:GRAD,padding:"28px 20px",textAlign:"center"}}>
         <img src="/logo.png" alt="DS" width="84" height="84" style={{borderRadius:22,display:"block",margin:"0 auto 14px",boxShadow:"0 6px 18px #0004"}}/>
         <h1 style={{color:"white",margin:"0 0 6px",fontSize:26,fontWeight:900}}>דו שיח</h1>
-        <p style={{color:"#D6F5E7",margin:0,fontSize:15}}>מערכת הרשמה חכמה לשיחות הורים</p>
+        <p style={{color:"#D8E2FF",margin:0,fontSize:15}}>מערכת הרשמה חכמה לשיחות הורים</p>
       </div>
 
       <div style={{maxWidth:480,margin:"0 auto",padding:"28px 16px"}}>
@@ -628,7 +639,7 @@ function StudentRoster({onDone}){
 }
 
 // ── SETUP ─────────────────────────────────────────────────────────────────────
-function Setup({onComplete,hub,hid,staff,autoStudents,onBack}){
+function Setup({onComplete,hub,hid,staff,autoStudents,onBack,jk}){
   const [name,setName]=useState(staff?.name||""); const [subject,setSubject]=useState(staff?.subject||"");
   const [date,setDate]=useState(hub?.date||""); const [start,setStart]=useState(hub?.startTime||"08:00");
   const [end,setEnd]=useState(hub?.endTime||"14:00"); const [dur,setDur]=useState(hub?.duration||10);
@@ -642,7 +653,7 @@ function Setup({onComplete,hub,hid,staff,autoStudents,onBack}){
     if(hid&&staff){ let ok=false; try{ ok=await db.claimStaff(hid,staff.id,sid); }catch(e){ console.error(e); } if(!ok){ alert("השם הזה כבר נתפס. פני למנהל/ת."); setSaving(false); return; } }
     const slots=genSlots(start,end,dur);
     const key=secretKey();
-    const d={teacherName:name.trim(),subject,date,startTime:start,endTime:end,duration:dur,slots,students,sid,...(hid?{hid}:{})};
+    const d={teacherName:name.trim(),subject,date,startTime:start,endTime:end,duration:dur,slots,students,sid,...(hid?{hid}:{}),...(jk?{jk}:{})};
     try{ await db.createSession(d,key); if(hid) await db.joinHub(hid,d,staff?arr(staff.classes):null,staff?.role); }
     catch(e){ console.error(e); alert("לא הצלחנו לשמור. בדקי חיבור לאינטרנט ונסי שוב."); setSaving(false); return; }
     onComplete({...d,adminKey:key});
@@ -729,7 +740,7 @@ function ParentView({data,onBook}){
       <div style={{background:GRAD,padding:"14px 20px"}}>
         <div style={{maxWidth:480,margin:"0 auto"}}>
           <h1 style={{color:"white",margin:0,fontSize:17,fontWeight:800}}>📅 {data.teacherName}{data.subject?` · ${data.subject}`:""}</h1>
-          <div style={{color:"#D6F5E7",fontSize:13,marginTop:2}}>{fmtDate(data.date)} · {data.duration}′ לשיחה</div>
+          <div style={{color:"#D8E2FF",fontSize:13,marginTop:2}}>{fmtDate(data.date)} · {data.duration}′ לשיחה</div>
         </div>
       </div>
       <div style={{maxWidth:480,margin:"0 auto",padding:"24px 16px"}}>
@@ -968,7 +979,7 @@ function HubBroadcast({hid,hub,teachers,students,onClose}){
   );
 }
 
-function HubRosterModal({hid,hkey,jkey,onClose}){
+function HubRosterModal({hid,hkey,jkey,onClose,add,existing}){
   const [text,setText]=useState(""); const [students,setStudents]=useState(null); const [err,setErr]=useState(""); const [busy,setBusy]=useState(false);
   const fromRows=rows=>{ const st=parseRosterRows(rows); setStudents(st); setErr(st.length?"":"לא זוהו תלמידים. בדקי את הפורמט."); };
   const fromText=t=>{ setText(t); fromRows(t.split("\n").map(l=>l.split(/\t|,/))); };
@@ -982,18 +993,25 @@ function HubRosterModal({hid,hkey,jkey,onClose}){
   };
   const byClass=students?Object.entries(students.reduce((m,x)=>{ const k=x.class||"ללא כיתה"; m[k]=(m[k]||0)+1; return m; },{})):[];
   const noPhone=students?students.filter(x=>!x.phones.length).length:0;
-  const save=async()=>{ setBusy(true); try{ await db.saveHubRoster(hid,hkey,students,jkey); onClose(); }catch(e){ console.error(e); alert("השמירה נכשלה."); setBusy(false); } };
+  const save=async()=>{ setBusy(true); try{
+      let all=students;
+      if(add){
+        const key=x=>String(x.name||"").trim().toLowerCase()+"|"+normClass(x.class);
+        const have=new Set((existing||[]).map(key)); const stamp=Date.now().toString(36);
+        all=[...(existing||[]),...students.filter(x=>!have.has(key(x))).map((x,i)=>({...x,id:"a"+stamp+i}))];
+      }
+      await db.saveHubRoster(hid,hkey,all,jkey); onClose(); }catch(e){ console.error(e); alert("השמירה נכשלה."); setBusy(false); } };
   return(
     <Modal wide onClose={onClose}>
-      <h3 style={{margin:"0 0 4px",color:C.primary}}>📋 רשימת תלמידים של בית הספר</h3>
-      <p style={{margin:"0 0 12px",color:C.muted,fontSize:13}}>אפשר להעלות את "דוח אלפון" כמו שהוא (אקסל), או להדביק שורות בצורה: שם, טלפון, כיתה.</p>
+      <h3 style={{margin:"0 0 4px",color:C.primary}}>{add?"➕ הוספת תלמידים לרשימה":"📋 רשימת תלמידים של בית הספר"}</h3>
+      <p style={{margin:"0 0 12px",color:C.muted,fontSize:13}}>{add?"התלמידים החדשים יתווספו לרשימה הקיימת (בלי למחוק). שורה לכל תלמיד: שם, טלפון, כיתה.":"אפשר להעלות את \"דוח אלפון\" כמו שהוא (אקסל), או להדביק שורות בצורה: שם, טלפון, כיתה."}</p>
       <input type="file" accept=".xlsx,.xls,.csv,.txt" onChange={onFile} style={{marginBottom:10,fontSize:13}}/>
       <textarea value={text} onChange={e=>fromText(e.target.value)} placeholder={"נועה לוי, 0501234567, ז1"} style={{...iStyle,height:90,resize:"vertical",fontSize:13,marginBottom:10}}/>
       {err&&<div style={{color:C.danger,fontSize:13,marginBottom:8}}>{err}</div>}
       {students&&students.length>0&&<div style={{background:C.light,borderRadius:10,padding:"10px 14px",fontSize:13,marginBottom:12,lineHeight:1.8}}>
         <b>נמצאו {students.length} תלמידים</b><br/>{byClass.map(([k,v])=>`${k}: ${v}`).join(" · ")}<br/>{noPhone>0?`⚠️ ${noPhone} תלמידים בלי טלפון הורה`:"✓ לכולם יש טלפון הורה"}
       </div>}
-      <div style={{display:"flex",gap:8}}><Btn full disabled={!students||!students.length||busy} onClick={save}>{busy?"⏳ שומר...":"✓ שמירת הרשימה"}</Btn><Btn ghost onClick={onClose}>ביטול</Btn></div>
+      <div style={{display:"flex",gap:8}}><Btn full disabled={!students||!students.length||busy} onClick={save}>{busy?"⏳ שומר...":add?"✓ הוספה לרשימה":"✓ שמירת הרשימה"}</Btn><Btn ghost onClick={onClose}>ביטול</Btn></div>
     </Modal>
   );
 }
@@ -1094,6 +1112,7 @@ function StaffPick({hub,staff,onPick}){
 function Dashboard({data,sessionId,adminKey}){
   const [tab,setTab]=useState("schedule");
   const [rq,setRq]=useState(""); const [rc,setRc]=useState("");
+  const [syncMsg,setSyncMsg]=useState(""); const [addF,setAddF]=useState(null);
   const [activeSlot,setActiveSlot]=useState(null);
   const [shareOpen,setShareOpen]=useState(false);
   const [remindOpen,setRemindOpen]=useState(false);
@@ -1122,6 +1141,21 @@ function Dashboard({data,sessionId,adminKey}){
   const rClasses=[...new Set((data.students||[]).map(x=>x.class).filter(Boolean))].sort();
   const shown=(data.students||[]).filter(x=>(!rc||x.class===rc)&&(!rq.trim()||x.name.includes(rq.trim())));
   const rlink=data.hid?`${window.location.href.split("?")[0]}?h=${data.hid}`:`${window.location.href.split("?")[0]}?s=${sessionId}`;
+  const sync=async(silent)=>{
+    if(!data.hid||!data.jk) return;
+    try{
+      const cur=data.students||[]; const ns=await db.syncFromHub(data.hid,data.jk,sessionId,cur);
+      if(ns){ await save({...data,students:ns}); await db.setInvite(sessionId,ns); setSyncMsg(`✓ נוספו ${ns.length-cur.length} תלמידים חדשים מרשימת בית הספר`); }
+      else if(!silent) setSyncMsg("הרשימה מעודכנת ✓");
+    }catch(e){ console.error(e); if(!silent) setSyncMsg("הרענון נכשל, נסי שוב."); }
+  };
+  useEffect(()=>{ sync(true); },[data.hid,data.jk]);
+  const addStudent=async()=>{
+    const nm=addF.name.trim(); if(!nm) return; const ph=addF.phone.trim();
+    const st={id:"m"+Date.now().toString(36),name:nm,class:addF.cls.trim(),phone:ph,phones:ph?[ph]:[],inv:true};
+    const students=[...(data.students||[]),st]; await save({...data,students}); try{ await db.setInvite(sessionId,students); }catch(e){ console.error(e); }
+    setAddF(null); setSyncMsg("✓ התלמיד/ה נוסף/ה");
+  };
   const setInv=async(ids,val)=>{ const set_=new Set(ids); const students=data.students.map(x=>set_.has(x.id)?{...x,inv:val}:x); await save({...data,students}); try{ await db.setInvite(sessionId,students); }catch(e){ console.error(e); } };
 
   const slotStyle={
@@ -1137,7 +1171,7 @@ function Dashboard({data,sessionId,adminKey}){
         <div style={{maxWidth:620,margin:"0 auto",padding:"12px 16px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
           <div>
             <h1 style={{color:"white",margin:0,fontSize:16,fontWeight:800}}>📅 {data.teacherName}{data.subject?` · ${data.subject}`:""}</h1>
-            <div style={{color:"#D6F5E7",fontSize:12,marginTop:1}}>{fmtDate(data.date)}</div>
+            <div style={{color:"#D8E2FF",fontSize:12,marginTop:1}}>{fmtDate(data.date)}</div>
           </div>
           <div style={{display:"flex",gap:7}}>
             <Btn sm color={C.warm} onClick={()=>setShareOpen(true)}>📤 הזמנה</Btn>
@@ -1247,6 +1281,16 @@ function Dashboard({data,sessionId,adminKey}){
 
         {tab==="roster"&&(
           <div>
+            <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10}}>
+              <Btn sm ghost onClick={()=>setAddF({name:"",cls:"",phone:""})}>➕ הוספת תלמיד</Btn>
+              {data.hid&&data.jk&&<Btn sm ghost onClick={()=>{ setSyncMsg(""); sync(false); }}>🔄 רענון מרשימת בית הספר</Btn>}
+            </div>
+            {syncMsg&&<div style={{background:C.light,borderRadius:9,padding:"7px 12px",fontSize:13,marginBottom:10,color:C.primary}}>{syncMsg}</div>}
+            {addF&&<div style={{background:C.card,border:`1.5px solid ${C.border}`,borderRadius:12,padding:12,marginBottom:12,display:"flex",flexDirection:"column",gap:8}}>
+              <input style={iStyle} placeholder="שם התלמיד/ה *" value={addF.name} onChange={e=>setAddF({...addF,name:e.target.value})}/>
+              <div style={{display:"flex",gap:8}}><input style={iStyle} placeholder="כיתה (ז1)" value={addF.cls} onChange={e=>setAddF({...addF,cls:e.target.value})}/><input style={iStyle} type="tel" placeholder="טלפון הורה" value={addF.phone} onChange={e=>setAddF({...addF,phone:e.target.value})}/></div>
+              <div style={{display:"flex",gap:8}}><Btn sm disabled={!addF.name.trim()} onClick={addStudent}>✓ הוספה</Btn><Btn sm ghost onClick={()=>setAddF(null)}>ביטול</Btn></div>
+            </div>}
             {(!data.students||data.students.length===0)
               ?<div style={{textAlign:"center",padding:"40px 20px",color:C.muted}}><div style={{fontSize:40,marginBottom:10}}>📋</div>לא הוזנה רשימת תלמידים</div>
               :<>
@@ -1381,7 +1425,7 @@ function ReportModal({hub,teachers,staff,students,onClose}){
 
 function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
   const [rosterOpen,setRosterOpen]=useState(false);
-  const [bcOpen,setBcOpen]=useState(false);
+  const [bcOpen,setBcOpen]=useState(false); const [addOpen,setAddOpen]=useState(false);
   const students=arr(priv?.students);
   const base=window.location.href.split("?")[0];
   useEffect(()=>{ if(priv&&!priv.jkey){ db.ensureJkey(hid,hkey).catch(()=>{}); } },[!!(priv&&priv.jkey)]);
@@ -1392,7 +1436,7 @@ function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl",color:C.text}}>
       <div style={{background:GRAD,padding:"14px 20px"}}><div style={{maxWidth:520,margin:"0 auto"}}>
         <h1 style={{color:"white",margin:0,fontSize:17,fontWeight:800}}>👑 {hub.name}</h1>
-        <div style={{color:"#D6F5E7",fontSize:13,marginTop:2}}>{fmtDate(hub.date)} · {hub.startTime}–{hub.endTime} · {hub.duration}′ לשיחה</div>
+        <div style={{color:"#D8E2FF",fontSize:13,marginTop:2}}>{fmtDate(hub.date)} · {hub.startTime}–{hub.endTime} · {hub.duration}′ לשיחה</div>
       </div></div>
       <div style={{maxWidth:520,margin:"0 auto",padding:"20px 16px"}}>
         <CopyRow color={C.primary} title="🔐 קישור ניהול שלך – לשמור!" sub="חזרה לעמוד הזה בכל זמן" link={adminLink} msg={`קישור ניהול – ${hub.name}\n${adminLink}`}/>
@@ -1418,10 +1462,12 @@ function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
           <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px"}}>{students.length?`רשימת בית הספר: ${students.length} תלמידים${arr(hub.classes).length?" · כיתות: "+arr(hub.classes).join(", "):""}`:"כדי לדעת מי לא נרשם, יש להעלות רשימת תלמידים וטלפונים של כל בית הספר."}</div>
           <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
             <Btn sm ghost onClick={()=>setRosterOpen(true)}>{students.length?"החלפת רשימה":"העלאת רשימה"}</Btn>
+            {students.length>0&&<Btn sm ghost onClick={()=>setAddOpen(true)}>➕ הוספת תלמידים</Btn>}
             <Btn sm color={C.warm} disabled={!students.length} onClick={()=>setBcOpen(true)}>שלחי הודעה למי שלא נרשם</Btn>
           </div>
         </div>
         {repOpen&&<ReportModal hub={hub} teachers={teachers} staff={staff} students={students} onClose={()=>setRepOpen(false)}/>}
+        {addOpen&&<HubRosterModal hid={hid} hkey={hkey} jkey={priv?.jkey} add existing={students} onClose={()=>setAddOpen(false)}/>}
         {rosterOpen&&<HubRosterModal hid={hid} hkey={hkey} jkey={priv?.jkey} onClose={()=>setRosterOpen(false)}/>}
         {bcOpen&&<HubBroadcast hid={hid} hub={hub} teachers={teachers} students={students} onClose={()=>setBcOpen(false)}/>}
         <h3 style={{margin:"20px 0 10px",color:C.primary}}>מורים שהצטרפו ({teachers.length})</h3>
@@ -1497,7 +1543,7 @@ function HubParent({hub,teachers}){
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl",color:C.text}}>
       <div style={{background:GRAD,padding:"14px 20px"}}><div style={{maxWidth:480,margin:"0 auto"}}>
         <h1 style={{color:"white",margin:0,fontSize:17,fontWeight:800}}>📅 {hub.name}</h1>
-        <div style={{color:"#D6F5E7",fontSize:13,marginTop:2}}>{fmtDate(hub.date)} · {hub.duration}′ לשיחה</div>
+        <div style={{color:"#D8E2FF",fontSize:13,marginTop:2}}>{fmtDate(hub.date)} · {hub.duration}′ לשיחה</div>
       </div></div>
       <div style={{maxWidth:480,margin:"0 auto",padding:"24px 16px"}}>
         {step==="form"&&<>
@@ -1591,7 +1637,7 @@ export default function App(){
       if(newData) return <SaveLinks data={newData} sessionId={newData.sid} adminKey={newData.adminKey} onDone={handleSaveDone}/>;
       if(H.staff.length>0&&!staffPick) return H.staff.some(t=>t.ph)?<StaffLogin hid={urlJoin} hub={H.hub} staff={H.staff} onPick={setStaffPick}/>:<StaffPick hub={H.hub} staff={H.staff} onPick={setStaffPick}/>;
       if(staffPick&&autoSt===undefined) return <Center icon="📋" title="טוען את התלמידים שלך..."/>;
-      return <Setup hub={H.hub} hid={urlJoin} staff={staffPick} autoStudents={autoSt||null} onBack={staffPick?()=>{ setStaffPick(null); setAutoSt(undefined); }:null} onComplete={handleSetupComplete}/>;
+      return <Setup hub={H.hub} hid={urlJoin} staff={staffPick} autoStudents={autoSt||null} jk={urlJ} onBack={staffPick?()=>{ setStaffPick(null); setAutoSt(undefined); }:null} onComplete={handleSetupComplete}/>;
     }
     return <HubParent hub={H.hub} teachers={H.teachers}/>;
   }
