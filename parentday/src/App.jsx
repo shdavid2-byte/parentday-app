@@ -88,6 +88,7 @@ ${link}
 // book:SID:SLOTID      -> a booking {booking,status,note}                      (teacher reads this)
 // private:SID:KEY      -> {students:[...]}  KEY is secret and lives only in the teacher's admin link
 const arr = x => Array.isArray(x) ? x.filter(Boolean) : Object.values(x||{});
+const codeHash = async (hid,c) => { const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("pdc:"+hid+":"+String(c||"").trim())); return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").slice(0,24); };
 const secretKey = () => Array.from(crypto.getRandomValues(new Uint8Array(12))).map(b=>b.toString(36).padStart(2,"0")).join("").slice(0,20);
 const normPhone = p => { let d=String(p||"").replace(/\D/g,""); if(d.startsWith("972")) d="0"+d.slice(3); if(d.length===9&&!d.startsWith("0")) d="0"+d; return d; };
 const phoneHash = async p => { const n=normPhone(p); if(n.length<9) return null; const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("pd1:"+n)); return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").slice(0,24); };
@@ -120,24 +121,26 @@ function parseRosterRows(rows){
 function parseStaffRows(rows){
   const cell=c=>String(c==null?"":c).trim();
   const clsOf=t=>{ const x=cell(t); return /כל/.test(x)?["*"]:x.split(/[\s,;،]+/).filter(Boolean); };
-  const mk=(name,role,subject,classes)=>{
+  const mk=(name,role,subject,classes,phone)=>{
     const home=/מחנ/.test(role)||/מחנ/.test(subject);
     const sub=subject&&!/^מחנ/.test(subject)?subject:"";
     const cl=classes.length?classes:["*"];
-    return {name,role:home?"homeroom":"subject",subject:sub||(home?("מחנך/ת "+cl.filter(c=>c!=="*").join(", ")).trim():""),classes:cl};
+    return {name,role:home?"homeroom":"subject",subject:sub||(home?("מחנך/ת "+cl.filter(c=>c!=="*").join(", ")).trim():""),classes:cl,phone:phone||""};
   };
   const hi=rows.findIndex(r=>r.some(c=>/^שם/.test(cell(c)))&&r.some(c=>/כיתה|כיתות|שכבה/.test(cell(c))));
   if(hi>=0){
     const H=rows[hi].map(cell);
-    const iN=H.findIndex(h=>/^שם/.test(h)), iR=H.findIndex(h=>/תפקיד|סוג/.test(h)), iS=H.findIndex(h=>/מקצוע/.test(h)), iC=H.findIndex(h=>/כיתה|כיתות|שכבה/.test(h));
-    return rows.slice(hi+1).map(r=>{ const name=cell(r[iN]); if(!name) return null; return mk(name,iR>=0?cell(r[iR]):"",iS>=0?cell(r[iS]):"",iC>=0?clsOf(r[iC]):[]); }).filter(Boolean);
+    const iN=H.findIndex(h=>/^שם/.test(h)), iR=H.findIndex(h=>/תפקיד|סוג/.test(h)), iS=H.findIndex(h=>/מקצוע/.test(h)), iC=H.findIndex(h=>/כיתה|כיתות|שכבה/.test(h)), iP=H.findIndex(h=>/טלפון|נייד|פלאפון|סלולר/.test(h));
+    return rows.slice(hi+1).map(r=>{ const name=cell(r[iN]); if(!name) return null; return mk(name,iR>=0?cell(r[iR]):"",iS>=0?cell(r[iS]):"",iC>=0?clsOf(r[iC]):[],iP>=0?cell(r[iP]):""); }).filter(Boolean);
   }
-  return rows.map(r=>{ const t=r.map(cell); if(!t[0]) return null; return mk(t[0],"",t[1]||"",clsOf(t.slice(2).join(" "))); }).filter(Boolean);
+  return rows.map(r=>{ const t0=r.map(cell); if(!t0[0]) return null;
+    const pi=t0.findIndex((x,i)=>i>0&&x.replace(/\D/g,"").length>=9); const phone=pi>=0?t0[pi]:""; const t=t0.filter((_,i)=>i!==pi);
+    return mk(t[0],"",t[1]||"",clsOf(t.slice(2).join(" ")),phone); }).filter(Boolean);
 }
 const PLACEHOLDER = {parentName:"נרשם/ה",phone:"",childName:""};
 
 const splitSession = d => ({
-  pub:{teacherName:d.teacherName,subject:d.subject||"",date:d.date,startTime:d.startTime,endTime:d.endTime,duration:d.duration,sid:d.sid,
+  pub:{teacherName:d.teacherName,subject:d.subject||"",date:d.date,startTime:d.startTime,endTime:d.endTime,duration:d.duration,sid:d.sid,...(d.hid?{hid:d.hid}:{}),
     slots:d.slots.map(s=>({id:s.id,start:s.start,end:s.end,type:s.type==="break"?"break":"free",taken:!!s.booking}))},
   books:Object.fromEntries(d.slots.filter(s=>s.booking).map(s=>[s.id,{booking:s.booking,status:s.status||null,note:s.note||""}])),
 });
@@ -164,9 +167,13 @@ const db = {
     await set(ref(_db,`hubprivate:${h.hid}:${key}`),{created:new Date().toISOString()});
   },
   async joinHub(hid,d,classes,role){
-    const hashes=[]; for(const st of (d.students||[])) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
+    const hashes=[]; for(const st of (d.students||[]).filter(x=>x.inv!==false)) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
     await set(ref(_db,`invite:${d.sid}`),{h:hashes.length?hashes:["-"]});
     await set(ref(_db,`hub:${hid}/teachers/${d.sid}`),{name:d.teacherName,subject:d.subject||"",role:role||"subject",classes:classes&&classes.length?classes:["*"]});
+  },
+  async setInvite(sid,students){
+    const hashes=[]; for(const st of (students||[]).filter(x=>x.inv!==false)) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
+    await set(ref(_db,`invite:${sid}`),{h:hashes.length?hashes:["-"]});
   },
   async setDelay(sid,min){
     if(min>0) await set(ref(_db,`session:${sid}/delay`),{min,at:Date.now()});
@@ -184,7 +191,20 @@ const db = {
     if(Object.keys(roster).length) await set(ref(_db,`hub:${hid}/roster`),roster); else await remove(ref(_db,`hub:${hid}/roster`));
     if(classes.length) await set(ref(_db,`hub:${hid}/classes`),classes); else await remove(ref(_db,`hub:${hid}/classes`));
   },
-  async addStaff(hid,list){ await Promise.all(list.map(t=>set(ref(_db,`hub:${hid}/staff/${uid()}${uid()}`),{name:t.name,role:t.role||"subject",subject:t.subject||"",classes:t.classes.length?t.classes:["*"]}))); },
+  async addStaff(hid,list){ await Promise.all(list.map(async t=>{ const ph=await phoneHash(t.phone); const o={name:t.name,role:t.role||"subject",subject:t.subject||"",classes:t.classes.length?t.classes:["*"]}; if(ph) o.ph=ph; return set(ref(_db,`hub:${hid}/staff/${uid()}${uid()}`),o); })); },
+  async setCode(hid,key,code){ await set(ref(_db,`hubprivate:${hid}:${key}/code`),String(code)); await set(ref(_db,`hub:${hid}/codeHash`),await codeHash(hid,code)); },
+  // everything about every teacher's day (slots + bookings + statuses) for the manager's report
+  async fullReport(teachers){
+    return await Promise.all(teachers.map(async t=>{
+      const ps=await get(ref(_db,`session:${t.sid}`)); const slots=ps.exists()?arr(ps.val().slots):[];
+      const full=await Promise.all(slots.map(async sl=>{
+        if(!sl.taken) return {...sl,booking:null,status:null,note:""};
+        const b=await get(ref(_db,`book:${t.sid}:${sl.id}`)); const v=b.exists()?b.val():{};
+        return {...sl,booking:v.booking||null,status:v.status||null,note:v.note||""};
+      }));
+      return {t,slots:full};
+    }));
+  },
   async ensureJkey(hid,key){ await set(ref(_db,`hubprivate:${hid}:${key}/jkey`),secretKey()); },
   async removeStaff(hid,id){ await remove(ref(_db,`hub:${hid}/staff/${id}`)); },
   async claimStaff(hid,id,sid){ const r=await runTransaction(ref(_db,`hub:${hid}/staff/${id}/sid`),c=>c?undefined:sid); return r.committed; },
@@ -266,10 +286,83 @@ const parseStudents = (text) =>
     return {id:uid(),name:parts.join(" "),phone:""};
   });
 
+const gradeOf = c => String(c||"").replace(/\d+$/,"");
+// scope: {type:"school"} | {type:"grade",values:["ז"]} | {type:"classes",values:["ז1","ח2"]}
+const exportHubReport = async (hub,teachers,staff,students,scope={type:"school"}) => {
+  const XLSX=await import("xlsx");
+  const rep=await db.fullReport(teachers);
+  const SL={arrived:"השיחה התקיימה",cancelled:"בוטלה",noshow:"לא התקיימה (לא הגיע/ה)",changed:"שונה שעה"};
+  const inScope=cls=>{ if(scope.type==="school") return true; const c=normClass(cls); if(!c) return false; return scope.type==="grade"?scope.values.includes(gradeOf(c)):scope.values.map(normClass).includes(c); };
+  const byPhone=new Map(), byName=new Map();
+  (students||[]).forEach(st=>{ studentPhones(st).forEach(p=>byPhone.set(normPhone(p),st)); byName.set(String(st.name||"").trim().toLowerCase(),st); });
+  const stOf=bk=>byPhone.get(normPhone(bk.phone))||byName.get(String(bk.childName||"").trim().toLowerCase())||null;
+  const wb=XLSX.utils.book_new(); const wide=(ws,w)=>{ ws["!cols"]=w.map(x=>({wch:x})); ws["!views"]=[{RTL:true}]; return ws; };
+  const sum=[["מורה","מקצוע","שעות פנויות","נרשמו","התקיימו","בוטלו","לא התקיימו","ממתינים"]];
+  const T={free:0,booked:0,arrived:0,cancelled:0,noshow:0,pending:0};
+  const all=[["מורה","שעה","שם ההורה","טלפון","שם התלמיד/ה","כיתה","סטטוס","הערת המורה"]];
+  const regPhones=new Set(), regKids=new Set();
+  for(const {t,slots} of rep){
+    const bk=slots.filter(x=>x.taken&&x.booking&&inScope((stOf(x.booking)||{}).class));
+    const free=scope.type==="school"?slots.filter(x=>x.type!=="break"&&!x.taken).length:"";
+    if(scope.type!=="school"&&!bk.length) continue;
+    const c=k=>bk.filter(x=>x.status===k).length, pend=bk.filter(x=>!x.status||x.status==="changed").length;
+    sum.push([t.name,t.subject||"",free,bk.length,c("arrived"),c("cancelled"),c("noshow"),pend]);
+    if(free!=="") T.free+=free; T.booked+=bk.length; T.arrived+=c("arrived"); T.cancelled+=c("cancelled"); T.noshow+=c("noshow"); T.pending+=pend;
+    bk.sort((a,b)=>toMin(a.start)-toMin(b.start)).forEach(x=>{
+      all.push([t.name,`${x.start}–${x.end}`,x.booking.parentName||"",x.booking.phone||"",x.booking.childName||"",(stOf(x.booking)||{}).class||"",SL[x.status]||"נקבע",x.note||""]);
+      if(x.status!=="cancelled"){ regPhones.add(normPhone(x.booking.phone)); regKids.add(String(x.booking.childName||"").trim().toLowerCase()); }
+    });
+  }
+  sum.push(["סה״כ","",scope.type==="school"?T.free:"",T.booked,T.arrived,T.cancelled,T.noshow,T.pending]);
+  if(scope.type==="school"){ const nj=staff.filter(x=>!x.sid); if(nj.length){ sum.push([]); sum.push(["עדיין לא הצטרפו:"]); nj.forEach(x=>sum.push([x.name,x.subject||""])); } }
+  const title=scope.type==="school"?"כל בית הספר":scope.type==="grade"?"שכבה "+scope.values.join(", "):"כיתות "+scope.values.join(", ");
+  sum.unshift([`${hub.name} · ${title} · ${hub.date||""}`],[]);
+  XLSX.utils.book_append_sheet(wb,wide(XLSX.utils.aoa_to_sheet(sum),[22,18,12,10,10,10,12,10]),"סיכום לפי מורה");
+  XLSX.utils.book_append_sheet(wb,wide(XLSX.utils.aoa_to_sheet(all),[22,14,18,14,18,8,22,30]),"כל השיחות");
+  const scoped=(students||[]).filter(st=>inScope(st.class));
+  if(scoped.length){
+    const isReg=st=>studentPhones(st).some(p=>regPhones.has(normPhone(p)))||regKids.has(String(st.name||"").trim().toLowerCase());
+    const byC={}; const un=[["שם התלמיד/ה","כיתה","טלפון הורה 1","טלפון הורה 2"]];
+    scoped.forEach(st=>{ const k=st.class||"ללא כיתה"; const o=byC[k]||(byC[k]={n:0,r:0}); o.n++; if(isReg(st)) o.r++; else { const ps=studentPhones(st); un.push([st.name,st.class||"",ps[0]||"",ps[1]||""]); } });
+    const cls=[["כיתה","תלמידים","נרשמו","לא נרשמו","אחוז נרשמו"]];
+    Object.keys(byC).sort().forEach(k=>{ const o=byC[k]; cls.push([k,o.n,o.r,o.n-o.r,Math.round(100*o.r/o.n)+"%"]); });
+    const tn=scoped.length, tr=Object.values(byC).reduce((a,o)=>a+o.r,0); cls.push(["סה״כ",tn,tr,tn-tr,Math.round(100*tr/tn)+"%"]);
+    XLSX.utils.book_append_sheet(wb,wide(XLSX.utils.aoa_to_sheet(cls),[14,10,10,10,12]),"לפי כיתה");
+    XLSX.utils.book_append_sheet(wb,wide(XLSX.utils.aoa_to_sheet(un),[22,10,14,14]),"לא נרשמו");
+  }
+  const tag=scope.type==="school"?"בית_ספר":scope.values.join("_");
+  XLSX.writeFile(wb,`דוח_דו_שיח_${tag}_${hub.date||""}.xlsx`);
+};
+const printSchedule = (data) => {
+  const esc=x=>String(x==null?"":x).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+  const SL={arrived:"השיחה התקיימה",cancelled:"בוטלה",noshow:"לא התקיימה"};
+  const slots=[...data.slots].sort((a,b)=>toMin(a.start)-toMin(b.start));
+  const booked=slots.filter(x=>x.booking).length;
+  const rows=slots.map(x=>{
+    if(x.type==="break") return `<tr class="br"><td>${x.start}–${x.end}</td><td colspan="4">☕ הפסקה</td></tr>`;
+    if(!x.booking) return `<tr class="fr"><td>${x.start}–${x.end}</td><td colspan="4">פנוי</td></tr>`;
+    return `<tr><td>${x.start}–${x.end}</td><td><b>${esc(x.booking.childName)}</b></td><td>${esc(x.booking.parentName)}<br><span class="ph">${esc(x.booking.phone)}</span></td><td class="ck">${x.status?esc(SL[x.status]||""):"☐ התקיימה &nbsp; ☐ לא"}</td><td class="nt">${esc(x.note)}</td></tr>`;
+  }).join("");
+  const html=`<!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>לוח שיחות</title><style>
+    body{font-family:Arial,'Heebo',sans-serif;margin:18px;color:#111}
+    h1{font-size:20px;margin:0 0 2px} .sub{color:#555;font-size:13px;margin-bottom:12px}
+    table{width:100%;border-collapse:collapse;font-size:13px} th,td{border:1px solid #999;padding:6px 8px;text-align:right;vertical-align:top}
+    th{background:#e6f4ef} tr{page-break-inside:avoid} .br td{background:#f0f0f0;color:#555} .fr td{color:#999} .ph{color:#555;font-size:12px;direction:ltr;unicode-bidi:embed}
+    .ck{white-space:nowrap;font-size:12px} .nt{min-width:130px;height:34px} .ft{margin-top:12px;font-size:11px;color:#777;text-align:center}
+  </style></head><body>
+    <h1>${esc(data.teacherName)}${data.subject?" · "+esc(data.subject):""}</h1>
+    <div class="sub">${esc(fmtDate(data.date))} · ${esc(data.startTime)}–${esc(data.endTime)} · ${booked} שיחות</div>
+    <table><thead><tr><th>שעה</th><th>תלמיד/ה</th><th>הורה</th><th>סטטוס</th><th>הערות</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="ft">דו שיח · © SD | שירן דוד</div>
+  </body></html>`;
+  const f=document.createElement("iframe"); f.style.cssText="position:fixed;right:0;bottom:0;width:0;height:0;border:0";
+  document.body.appendChild(f); const d=f.contentWindow.document; d.open(); d.write(html); d.close();
+  setTimeout(()=>{ try{ f.contentWindow.focus(); f.contentWindow.print(); }catch(e){ alert("ההדפסה לא נפתחה."); } setTimeout(()=>f.remove(),60000); },300);
+};
 const exportXLSX = async (data) => {
-  const XLSX=await import("https://cdn.sheetjs.com/xlsx-0.20.1/package/xlsx.mjs");
+  const XLSX=await import("xlsx");
   const wb=XLSX.utils.book_new();
-  const statusLabel={arrived:"הגיע/ה",cancelled:"ביטל/ה",noshow:"לא הגיע/ה",changed:"שונה שעה"};
+  const statusLabel={arrived:"השיחה התקיימה",cancelled:"בוטלה",noshow:"לא התקיימה (לא הגיע/ה)",changed:"שונה שעה"};
   const rows1=[
     [`סיכום יום הורים — ${data.teacherName}${data.subject?" ("+data.subject+")":""}`],
     [`תאריך: ${fmtDate(data.date)}`],[],
@@ -284,7 +377,7 @@ const exportXLSX = async (data) => {
   const arrived=data.slots.filter(s=>s.status==="arrived").length;
   const cancelled=data.slots.filter(s=>s.status==="cancelled").length;
   const noshow=data.slots.filter(s=>s.status==="noshow").length;
-  rows1.push([],[],["סיכום:","נרשמו:",booked,"הגיעו:",arrived,"ביטלו:",cancelled,"לא הגיעו:",noshow]);
+  rows1.push([],[],["סיכום:","נרשמו:",booked,"התקיימו:",arrived,"בוטלו:",cancelled,"לא התקיימו:",noshow]);
   const ws1=XLSX.utils.aoa_to_sheet(rows1);
   ws1["!cols"]=[{wch:10},{wch:10},{wch:20},{wch:18},{wch:14},{wch:12},{wch:24}];
   XLSX.utils.book_append_sheet(wb,ws1,"לוח שעות");
@@ -348,14 +441,14 @@ function Welcome({onStart,onHub}){
     {icon:"📋", title:"הוסף רשימת תלמידים", desc:"הדבק שמות וטלפונים כדי לעקוב מי לא נרשם"},
     {icon:"🔐", title:"שמור את קישור הניהול", desc:"קישור קבוע שרק אתה/את שומרת — לניהול ומעקב"},
     {icon:"📤", title:"שלח להורים", desc:"קישור הרשמה — הורים בוחרים שעה בעצמם"},
-    {icon:"📊", title:"ביום עצמו", desc:"סמן הגיע / ביטל / לא הגיע, ובסוף ייצא לאקסל"},
+    {icon:"📊", title:"ביום עצמו", desc:"סמן שהשיחה התקיימה / בוטלה / לא התקיימה, הוסף הערה, ובסוף ייצא לאקסל"},
   ];
 
   return(
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl",color:C.text}}>
       <div style={{background:GRAD,padding:"28px 20px",textAlign:"center"}}>
-        <div style={{width:72,height:72,background:"rgba(255,255,255,0.15)",borderRadius:20,display:"inline-flex",alignItems:"center",justifyContent:"center",fontSize:36,marginBottom:14}}>📅</div>
-        <h1 style={{color:"white",margin:"0 0 6px",fontSize:26,fontWeight:900}}>יום הורים</h1>
+        <img src="/logo.png" alt="DS" width="84" height="84" style={{borderRadius:22,display:"block",margin:"0 auto 14px",boxShadow:"0 6px 18px #0004"}}/>
+        <h1 style={{color:"white",margin:"0 0 6px",fontSize:26,fontWeight:900}}>דו שיח</h1>
         <p style={{color:"#D6F5E7",margin:0,fontSize:15}}>מערכת הרשמה חכמה לשיחות הורים</p>
       </div>
 
@@ -478,7 +571,7 @@ function StudentRoster({onDone}){
     if(ext==="csv"||ext==="txt"){ const t=await file.text(); setText(t); parseAndPreview(t); }
     else if(ext==="xlsx"||ext==="xls"){
       try{
-        const XLSX=await import("https://cdn.sheetjs.com/xlsx-0.20.1/package/xlsx.mjs");
+        const XLSX=await import("xlsx");
         const buf=await file.arrayBuffer();
         const wb=XLSX.read(buf,{type:"array"});
         const ws=wb.Sheets[wb.SheetNames[0]];
@@ -535,7 +628,7 @@ function StudentRoster({onDone}){
 }
 
 // ── SETUP ─────────────────────────────────────────────────────────────────────
-function Setup({onComplete,hub,hid,staff,autoStudents}){
+function Setup({onComplete,hub,hid,staff,autoStudents,onBack}){
   const [name,setName]=useState(staff?.name||""); const [subject,setSubject]=useState(staff?.subject||"");
   const [date,setDate]=useState(hub?.date||""); const [start,setStart]=useState(hub?.startTime||"08:00");
   const [end,setEnd]=useState(hub?.endTime||"14:00"); const [dur,setDur]=useState(hub?.duration||10);
@@ -549,7 +642,7 @@ function Setup({onComplete,hub,hid,staff,autoStudents}){
     if(hid&&staff){ let ok=false; try{ ok=await db.claimStaff(hid,staff.id,sid); }catch(e){ console.error(e); } if(!ok){ alert("השם הזה כבר נתפס. פני למנהל/ת."); setSaving(false); return; } }
     const slots=genSlots(start,end,dur);
     const key=secretKey();
-    const d={teacherName:name.trim(),subject,date,startTime:start,endTime:end,duration:dur,slots,students,sid};
+    const d={teacherName:name.trim(),subject,date,startTime:start,endTime:end,duration:dur,slots,students,sid,...(hid?{hid}:{})};
     try{ await db.createSession(d,key); if(hid) await db.joinHub(hid,d,staff?arr(staff.classes):null,staff?.role); }
     catch(e){ console.error(e); alert("לא הצלחנו לשמור. בדקי חיבור לאינטרנט ונסי שוב."); setSaving(false); return; }
     onComplete({...d,adminKey:key});
@@ -560,6 +653,7 @@ function Setup({onComplete,hub,hid,staff,autoStudents}){
     <div style={{minHeight:"100vh",background:C.bg,display:"flex",alignItems:"center",justifyContent:"center",padding:20,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl"}}>
       <div style={{width:"100%",maxWidth:480}}>
         <div style={{textAlign:"center",marginBottom:20}}>
+          {(onBack||step==="students")&&<div style={{textAlign:"right",marginBottom:6}}><button onClick={()=>step==="students"?setStep("info"):onBack()} style={{background:"none",border:"none",color:C.primary,fontWeight:700,fontSize:14,cursor:"pointer",fontFamily:"inherit",padding:"4px 0"}}>→ חזרה</button></div>}
           <h1 style={{fontSize:22,fontWeight:900,color:C.primary,margin:"0 0 4px"}}>הגדרת יום הורים</h1>
           {hub&&<div style={{background:C.light,border:`1.5px solid ${C.accent}55`,borderRadius:10,padding:"8px 12px",fontSize:13,color:C.primary,marginTop:8}}>מצטרפ/ת אל: <strong>{hub.name}</strong><br/><span style={{color:C.muted,fontSize:12}}>השעות ממולאות לפי המנהל/ת. אפשר לשנות אותן, והפסקות מוסיפים אחר כך בלוח.</span></div>}
           <div style={{display:"flex",alignItems:"center",gap:8,justifyContent:"center",marginTop:12}}>
@@ -700,7 +794,7 @@ function SlotModal({slot,allSlots,onClose,onSave}){
   const [moveTo,setMoveTo]=useState("");
   const [tab,setTab]=useState("status");
   const freeSlots=allSlots.filter(s=>s.id!==slot.id&&s.type==="free"&&!s.booking);
-  const opts=[{v:"arrived",label:"✅ הגיע/ה",color:C.accent},{v:"cancelled",label:"❌ ביטל/ה",color:C.danger},{v:"noshow",label:"⏳ לא הגיע/ה",color:C.warm}];
+  const opts=[{v:"arrived",label:"✅ השיחה התקיימה",color:C.accent},{v:"cancelled",label:"❌ בוטלה",color:C.danger},{v:"noshow",label:"⏳ לא התקיימה",color:C.warm}];
   return(
     <Modal onClose={onClose}>
       <div style={{marginBottom:16}}>
@@ -753,10 +847,10 @@ function ShareModal({data,sessionId,onClose}){
 // ── REMINDERS MODAL ───────────────────────────────────────────────────────────
 function RemindersModal({data,sessionId,onClose}){
   const baseUrl=window.location.href.split("?")[0];
-  const link=`${baseUrl}?s=${sessionId}`;
+  const link=data.hid?`${baseUrl}?h=${data.hid}`:`${baseUrl}?s=${sessionId}`;
   const regWithPhone=data.slots.filter(s=>s.booking?.phone&&s.type!=="break");
   const regNames=data.slots.filter(s=>s.booking).map(s=>s.booking.childName.trim().toLowerCase());
-  const unreg=(data.students||[]).filter(s=>!regNames.includes(s.name.trim().toLowerCase()));
+  const unreg=(data.students||[]).filter(s=>s.inv!==false&&!regNames.includes(s.name.trim().toLowerCase()));
   const unregWithPhone=unreg.filter(s=>s.phone);
   const unregNoPhone=unreg.filter(s=>!s.phone);
   const toIntl=p=>{ const n=p.replace(/[-\s]/g,""); return n.startsWith("0")?"972"+n.slice(1):n; };
@@ -916,17 +1010,17 @@ function HubStaffCard({hid,staff,classes}){
     catch(x){ console.error(x); setErr("לא הצלחנו לקרוא את הקובץ."); }
   };
   const template=async()=>{ const XLSX=await import("xlsx");
-    const ws=XLSX.utils.aoa_to_sheet([["שם","תפקיד","מקצוע","כיתות"],["רונית כהן","מחנך","","ז1"],["דנה לוי","מחנך","","ז2"],["אבי מזרחי","מקצועי","מתמטיקה","ז1 ז2"],["מזכירות","מקצועי","תשלומי הורים","כל הכיתות"]]);
-    ws["!cols"]=[{wch:18},{wch:10},{wch:16},{wch:14}]; const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,ws,"מורים"); XLSX.writeFile(wb,"תבנית מורים.xlsx"); };
+    const ws=XLSX.utils.aoa_to_sheet([["שם","תפקיד","מקצוע","כיתות","טלפון"],["רונית כהן","מחנך","","ז1","0501111111"],["דנה לוי","מחנך","","ז2","0502222222"],["אבי מזרחי","מקצועי","מתמטיקה","ז1 ז2","0503333333"],["מזכירות","מקצועי","תשלומי הורים","כל הכיתות","0504444444"]]);
+    ws["!cols"]=[{wch:18},{wch:10},{wch:16},{wch:14},{wch:14}]; const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,ws,"מורים"); XLSX.writeFile(wb,"תבנית מורים.xlsx"); };
   const add=async()=>{ if(!list.length) return; setBusy(true); try{ await db.addStaff(hid,list); setText(""); setFileList(null); }catch(e){ alert("השמירה נכשלה."); } setBusy(false); };
   return(
     <div style={{background:C.card,borderRadius:14,border:`1.5px solid ${C.border}`,padding:16,margin:"4px 0 12px"}}>
       <div style={{fontWeight:800,fontSize:15,color:C.primary}}>👩‍🏫 רשימת מורים וכיתות</div>
-      <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px",lineHeight:1.6}}>המורים בוחרים את שמם מהרשימה כשהם מצטרפים, ומקבלים אוטומטית את התלמידים של הכיתות שלהם. <b>מחנך</b> רואה את כיתתו. <b>מקצועי</b> רואה את כל הכיתות שהוא מלמד.{classes.length?` כיתות ברשימה: ${classes.join(", ")}`:""}</div>
+      <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px",lineHeight:1.6}}>המורים נכנסים עם מספר הטלפון שלהם והקוד (בלי לראות את שאר הצוות), ומקבלים אוטומטית את התלמידים של הכיתות שלהם. <b>מחנך</b> רואה את כיתתו. <b>מקצועי</b> רואה את כל הכיתות שהוא מלמד.{classes.length?` כיתות ברשימה: ${classes.join(", ")}`:""}</div>
       {staff.length>0&&<div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:10}}>
         {staff.map(t=><div key={t.id} style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",borderRadius:9,border:`1.5px solid ${C.border}`}}>
           <div style={{flex:1,minWidth:0}}><div style={{fontWeight:700,fontSize:14}}>{t.name}{t.subject?` · ${t.subject}`:""}</div><div style={{fontSize:12,color:C.muted}}>{t.role==="homeroom"?"מחנך/ת · ":"מקצועי/ת · "}{arr(t.classes).includes("*")?"כל הכיתות":arr(t.classes).join(", ")}</div></div>
-          <Tag color={t.sid?C.accent:C.muted}>{t.sid?"הצטרף/ה":"טרם"}</Tag>
+          {!t.ph&&<Tag color={C.warm}>⚠️ אין טלפון</Tag>}<Tag color={t.sid?C.accent:C.muted}>{t.sid?"הצטרף/ה":"טרם"}</Tag>
           <button onClick={()=>{ if(window.confirm("למחוק את "+t.name+" מהרשימה?")) db.removeStaff(hid,t.id); }} style={{background:"none",border:"none",color:C.danger,cursor:"pointer",fontSize:16}}>✕</button>
         </div>)}
       </div>}
@@ -934,13 +1028,47 @@ function HubStaffCard({hid,staff,classes}){
         <input type="file" accept=".xlsx,.xls,.csv" onChange={onFile} style={{fontSize:13,maxWidth:"100%"}}/>
         <Btn sm ghost onClick={template}>⬇️ הורדת תבנית אקסל</Btn>
       </div>
-      <textarea value={text} onChange={e=>{ setText(e.target.value); setFileList(null); }} placeholder={"או להדביק, שורה לכל מורה:\nרונית כהן, מחנך ז1, ז1\nאבי לוי, מתמטיקה, ז1 ז2"} style={{...iStyle,height:80,resize:"vertical",fontSize:13,marginBottom:8}}/>
+      <textarea value={text} onChange={e=>{ setText(e.target.value); setFileList(null); }} placeholder={"או להדביק, שורה לכל מורה:\nרונית כהן, מחנך, ז1, 0501234567\nאבי לוי, מתמטיקה, ז1 ז2, 0507654321"} style={{...iStyle,height:80,resize:"vertical",fontSize:13,marginBottom:8}}/>
       {err&&<div style={{color:C.danger,fontSize:13,marginBottom:6}}>{err}</div>}
       {list.length>0&&<div style={{background:C.light,borderRadius:9,padding:"8px 12px",fontSize:13,marginBottom:8,lineHeight:1.7}}>
         נמצאו {list.length} מורים: {list.filter(x=>x.role==="homeroom").length} מחנכים, {list.filter(x=>x.role!=="homeroom").length} מקצועיים<br/>
         <span style={{color:C.muted,fontSize:12}}>{list.slice(0,4).map(x=>x.name).join(", ")}{list.length>4?"…":""}</span>
       </div>}
       <Btn sm disabled={busy||!list.length} onClick={add}>{busy?"⏳":`➕ הוספה לרשימה${list.length?` (${list.length})`:""}`}</Btn>
+    </div>
+  );
+}
+
+function StaffLogin({hid,hub,staff,onPick}){
+  const [ph,setPh]=useState(""); const [code,setCode]=useState(""); const [err,setErr]=useState(""); const [busy,setBusy]=useState(false); const [fails,setFails]=useState(0);
+  const go=async()=>{
+    setErr(""); setBusy(true);
+    try{
+      const h=await phoneHash(ph); const t=h?staff.find(x=>x.ph===h):null;
+      const okCode=!hub.codeHash||(await codeHash(hid,code))===hub.codeHash;
+      if(!t||!okCode){ setFails(f=>f+1); setErr("הפרטים לא נמצאו. בדקו את הטלפון והקוד, או פנו למנהל/ת."); }
+      else if(t.sid){ setErr("כבר פתחת לוח. היכנסו מהקישור האישי שקיבלתם אז (נשמר אצלכם ביומן/בוואטסאפ). אם אבד, פנו למנהל/ת."); }
+      else onPick(t);
+    }catch(e){ console.error(e); setErr("משהו השתבש, נסו שוב."); }
+    setBusy(false);
+  };
+  const locked=fails>=6;
+  return(
+    <div style={{minHeight:"100vh",background:C.bg,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl",color:C.text}}>
+      <div style={{background:GRAD,padding:"14px 20px"}}><div style={{maxWidth:480,margin:"0 auto"}}><h1 style={{color:"white",margin:0,fontSize:17,fontWeight:800}}>📅 {hub.name}</h1></div></div>
+      <div style={{maxWidth:480,margin:"0 auto",padding:"24px 16px"}}>
+        <h2 style={{fontSize:18,fontWeight:800,color:C.primary,margin:"0 0 4px"}}>כניסת צוות 🔐</h2>
+        <p style={{color:C.muted,fontSize:14,margin:"0 0 16px"}}>הקלידו את מספר הטלפון שלכם ואת הקוד שקיבלתם מההנהלה.</p>
+        <div style={{background:C.card,borderRadius:14,border:`1.5px solid ${C.border}`,padding:18,display:"flex",flexDirection:"column",gap:14}}>
+          <div><Lbl>טלפון נייד</Lbl><input style={iStyle} type="tel" inputMode="tel" placeholder="050-1234567" value={ph} onChange={e=>setPh(e.target.value)}/></div>
+          {hub.codeHash&&<div><Lbl>קוד כניסה</Lbl><input style={iStyle} type="password" inputMode="numeric" placeholder="••••" value={code} onChange={e=>setCode(e.target.value)} onKeyDown={e=>e.key==="Enter"&&ph&&!busy&&!locked&&go()}/></div>}
+          {err&&<div style={{color:C.danger,fontSize:13}}>{err}</div>}
+          {locked&&<div style={{color:C.danger,fontSize:13}}>יותר מדי ניסיונות. רעננו את הדף או פנו למנהל/ת.</div>}
+          <Btn full disabled={!ph.trim()||busy||locked||(hub.codeHash&&!code.trim())} onClick={go}>{busy?"⏳ בודק...":"כניסה ←"}</Btn>
+        </div>
+        <p style={{color:C.muted,fontSize:12,marginTop:12}}>הטלפון שלכם לא ברשימה? פנו למנהל/ת.</p>
+      </div>
+      <Footer/>
     </div>
   );
 }
@@ -965,6 +1093,7 @@ function StaffPick({hub,staff,onPick}){
 // ── DASHBOARD ─────────────────────────────────────────────────────────────────
 function Dashboard({data,sessionId,adminKey}){
   const [tab,setTab]=useState("schedule");
+  const [rq,setRq]=useState(""); const [rc,setRc]=useState("");
   const [activeSlot,setActiveSlot]=useState(null);
   const [shareOpen,setShareOpen]=useState(false);
   const [remindOpen,setRemindOpen]=useState(false);
@@ -989,12 +1118,16 @@ function Dashboard({data,sessionId,adminKey}){
   const pending=booked.filter(s=>!s.status);
   const free=data.slots.filter(s=>s.type==="free"&&!s.booking);
   const regNames=booked.map(s=>s.booking.childName.trim().toLowerCase());
-  const unregistered=(data.students||[]).filter(s=>!regNames.includes(s.name.trim().toLowerCase()));
+  const unregistered=(data.students||[]).filter(s=>s.inv!==false&&!regNames.includes(s.name.trim().toLowerCase()));
+  const rClasses=[...new Set((data.students||[]).map(x=>x.class).filter(Boolean))].sort();
+  const shown=(data.students||[]).filter(x=>(!rc||x.class===rc)&&(!rq.trim()||x.name.includes(rq.trim())));
+  const rlink=data.hid?`${window.location.href.split("?")[0]}?h=${data.hid}`:`${window.location.href.split("?")[0]}?s=${sessionId}`;
+  const setInv=async(ids,val)=>{ const set_=new Set(ids); const students=data.students.map(x=>set_.has(x.id)?{...x,inv:val}:x); await save({...data,students}); try{ await db.setInvite(sessionId,students); }catch(e){ console.error(e); } };
 
   const slotStyle={
-    arrived:{bg:C.arrived,border:C.arrivedB,tag:{color:C.accent,label:"✅ הגיע/ה"}},
+    arrived:{bg:C.arrived,border:C.arrivedB,tag:{color:C.accent,label:"✅ התקיימה"}},
     cancelled:{bg:C.cancelled,border:C.cancelledB,tag:{color:C.danger,label:"❌ ביטל/ה"}},
-    noshow:{bg:C.noshow,border:C.noshowB,tag:{color:C.warm,label:"⏳ לא הגיע/ה"}},
+    noshow:{bg:C.noshow,border:C.noshowB,tag:{color:C.warm,label:"⏳ לא התקיימה"}},
     changed:{bg:C.changed,border:C.changedB,tag:{color:"#5B6FD4",label:"🔄 שונה שעה"}},
   };
 
@@ -1010,6 +1143,7 @@ function Dashboard({data,sessionId,adminKey}){
             <Btn sm color={C.warm} onClick={()=>setShareOpen(true)}>📤 הזמנה</Btn>
             <Btn sm color={C.purple} onClick={()=>setRemindOpen(true)}>🔔</Btn>
             <Btn sm color={data.delay?.min?C.danger:C.gold} onClick={()=>setDelayOpen(true)}>⏱ עיכוב</Btn>
+            <Btn sm ghost onClick={()=>printSchedule(data)}>🖨️</Btn>
             <Btn sm color={C.gold} disabled={exporting} onClick={async()=>{setExporting(true);try{await exportXLSX(data);}catch(e){alert(e.message);}finally{setExporting(false);}}}>
               {exporting?"...":"📊"}
             </Btn>
@@ -1019,7 +1153,7 @@ function Dashboard({data,sessionId,adminKey}){
 
       <div style={{maxWidth:620,margin:"0 auto",padding:"16px 14px"}}>
         <div style={{display:"grid",gridTemplateColumns:"repeat(5,1fr)",gap:7,marginBottom:16}}>
-          {[["נרשמו",booked.length,C.primary],["הגיעו",arrived.length,C.accent],["ביטלו",cancelled.length,C.danger],["ממתין",pending.length,C.warm],["פנויים",free.length,C.muted]].map(([l,v,col])=>(
+          {[["נרשמו",booked.length,C.primary],["התקיימו",arrived.length,C.accent],["בוטלו",cancelled.length,C.danger],["ממתין",pending.length,C.warm],["פנויים",free.length,C.muted]].map(([l,v,col])=>(
             <div key={l} style={{background:C.card,border:`1.5px solid ${C.border}`,borderRadius:10,padding:"9px 6px",textAlign:"center"}}>
               <div style={{fontSize:20,fontWeight:900,color:col}}>{v}</div>
               <div style={{fontSize:11,color:C.muted}}>{l}</div>
@@ -1089,7 +1223,7 @@ function Dashboard({data,sessionId,adminKey}){
                 </div>
               </div>
             )}
-            {[{list:arrived,label:"הגיעו",color:C.accent,icon:"✅"},{list:cancelled,label:"ביטלו",color:C.danger,icon:"❌"},{list:noshow,label:"לא הגיעו",color:C.warm,icon:"⏳"}].filter(g=>g.list.length>0).map(g=>(
+            {[{list:arrived,label:"התקיימו",color:C.accent,icon:"✅"},{list:cancelled,label:"בוטלו",color:C.danger,icon:"❌"},{list:noshow,label:"לא התקיימו",color:C.warm,icon:"⏳"}].filter(g=>g.list.length>0).map(g=>(
               <div key={g.label}>
                 <div style={{fontSize:13,fontWeight:700,color:g.color,marginBottom:8,display:"flex",alignItems:"center",gap:6}}>
                   <span style={{background:g.color,color:"white",borderRadius:20,padding:"2px 9px",fontSize:12}}>{g.list.length}</span> {g.label}
@@ -1116,18 +1250,30 @@ function Dashboard({data,sessionId,adminKey}){
             {(!data.students||data.students.length===0)
               ?<div style={{textAlign:"center",padding:"40px 20px",color:C.muted}}><div style={{fontSize:40,marginBottom:10}}>📋</div>לא הוזנה רשימת תלמידים</div>
               :<>
-                <div style={{fontSize:13,fontWeight:700,color:C.muted,marginBottom:12}}>{data.students.length} תלמידים · {unregistered.length} לא נרשמו</div>
+                <div style={{fontSize:13,fontWeight:700,color:C.muted,marginBottom:4}}>{data.students.length} תלמידים · {data.students.filter(x=>x.inv!==false).length} מוזמנים · {unregistered.length} מוזמנים שלא נרשמו</div>
+                <div style={{fontSize:12,color:C.muted,marginBottom:10}}>סמני ✓ ליד מי שאת רוצה להזמין. ההורה יראה ⭐ "הוזמנת" אצלך, ותוכלי לשלוח לו הזמנה בוואטסאפ.</div>
+                <div style={{display:"flex",gap:8,marginBottom:8,flexWrap:"wrap"}}>
+                  <input style={{...iStyle,flex:1,minWidth:130}} placeholder="🔍 חיפוש שם..." value={rq} onChange={e=>setRq(e.target.value)}/>
+                  {rClasses.length>1&&<select style={{...iStyle,width:"auto"}} value={rc} onChange={e=>setRc(e.target.value)}><option value="">כל הכיתות</option>{rClasses.map(c=><option key={c} value={c}>{c}</option>)}</select>}
+                </div>
+                <div style={{display:"flex",gap:8,marginBottom:10}}>
+                  <Btn sm ghost onClick={()=>setInv(shown.map(x=>x.id),true)}>סמני את כל המוצגים</Btn>
+                  <Btn sm ghost onClick={()=>setInv(shown.map(x=>x.id),false)}>נקי</Btn>
+                </div>
                 <div style={{display:"flex",flexDirection:"column",gap:6}}>
-                  {data.students.map(s=>{
-                    const isReg=regNames.includes(s.name.trim().toLowerCase());
-                    const slot=isReg?data.slots.find(sl=>sl.booking?.childName.trim().toLowerCase()===s.name.trim().toLowerCase()):null;
+                  {shown.map(st=>{
+                    const isReg=regNames.includes(st.name.trim().toLowerCase());
+                    const slot=isReg?data.slots.find(sl=>sl.booking?.childName.trim().toLowerCase()===st.name.trim().toLowerCase()):null;
+                    const on=st.inv!==false; const ph=(st.phones&&st.phones[0])||st.phone||"";
+                    const wmsg=`שלום 🙂 כאן ${data.teacherName}${data.subject?" ("+data.subject+")":""}. אשמח לשוחח איתכם על ${st.name} ביום ההורים (${fmtDate(data.date)}). לקביעת שיחה: ${rlink}`;
                     return(
-                      <div key={s.id} style={{padding:"10px 14px",borderRadius:10,border:`1.5px solid ${isReg?C.arrivedB+"55":C.noshowB+"44"}`,background:isReg?C.arrived:C.noshow,display:"flex",alignItems:"center",justifyContent:"space-between"}}>
-                        <div>
-                          <div style={{fontWeight:700,fontSize:14,color:C.primary}}>{s.name}</div>
-                          {s.phone&&<div style={{fontSize:12,color:C.muted,marginTop:1}}>{s.phone}</div>}
+                      <div key={st.id} style={{padding:"9px 12px",borderRadius:10,border:`1.5px solid ${isReg?C.arrivedB+"55":on?C.warm+"88":C.border}`,background:isReg?C.arrived:on?C.noshow:"white",display:"flex",alignItems:"center",gap:10}}>
+                        <input type="checkbox" checked={on} onChange={e=>setInv([st.id],e.target.checked)} style={{width:20,height:20,accentColor:C.primary}}/>
+                        <div style={{flex:1,minWidth:0}}>
+                          <div style={{fontWeight:700,fontSize:14,color:C.primary}}>{st.name}{st.class?<span style={{fontWeight:400,color:C.muted}}> · {st.class}</span>:null}</div>
+                          {ph&&<div style={{fontSize:12,color:C.muted}}>{ph}</div>}
                         </div>
-                        {isReg?<Tag color={C.accent}>✓ {slot?.start}</Tag>:<Tag color={C.warm}>⏳ לא נרשם/ה</Tag>}
+                        {isReg?<Tag color={C.accent}>✓ {slot?.start}</Tag>:on&&ph?<a href={`https://wa.me/${toIntl(ph)}?text=${encodeURIComponent(wmsg)}`} target="_blank" rel="noopener noreferrer" style={{background:"#25D366",color:"white",borderRadius:8,padding:"5px 11px",fontSize:13,fontWeight:700,textDecoration:"none",whiteSpace:"nowrap"}}>📱 הזמנה</a>:on?<Tag color={C.muted}>אין טלפון</Tag>:null}
                       </div>
                     );
                   })}
@@ -1211,12 +1357,36 @@ function TeacherRow({t}){
   );
 }
 
+function ReportModal({hub,teachers,staff,students,onClose}){
+  const classes=arr(hub.classes); const grades=[...new Set(classes.map(gradeOf))];
+  const [type,setType]=useState("school"); const [vals,setVals]=useState([]); const [busy,setBusy]=useState(false);
+  const toggle=v=>setVals(x=>x.includes(v)?x.filter(y=>y!==v):[...x,v]);
+  const pool=type==="grade"?grades:classes;
+  const chip=v=><button key={v} onClick={()=>toggle(v)} style={{padding:"6px 14px",borderRadius:20,border:`2px solid ${vals.includes(v)?C.primary:C.border}`,background:vals.includes(v)?C.primary:"white",color:vals.includes(v)?"white":C.text,fontWeight:700,fontSize:14,cursor:"pointer",fontFamily:"inherit"}}>{v}</button>;
+  const ok=type==="school"||vals.length>0;
+  const run=async()=>{ setBusy(true); try{ await exportHubReport(hub,teachers,staff,students,type==="school"?{type}:{type,values:vals}); onClose(); }catch(e){ console.error(e); alert("יצירת הדוח נכשלה."); setBusy(false); } };
+  return(
+    <Modal onClose={onClose}>
+      <h3 style={{margin:"0 0 4px",color:C.primary}}>📊 דוח אקסל</h3>
+      <p style={{margin:"0 0 12px",color:C.muted,fontSize:13}}>בחרי מה לכלול בדוח:</p>
+      <div style={{display:"flex",gap:8,marginBottom:12,flexWrap:"wrap"}}>
+        {[["school","🏫 כל בית הספר"],["grade","📚 שכבה"],["classes","🧑‍🎓 כיתות"]].map(([k,l])=><button key={k} onClick={()=>{setType(k);setVals([]);}} style={{padding:"8px 14px",borderRadius:10,border:`2px solid ${type===k?C.primary:C.border}`,background:type===k?C.light:"white",color:C.primary,fontWeight:800,fontSize:14,cursor:"pointer",fontFamily:"inherit"}}>{l}</button>)}
+      </div>
+      {type!=="school"&&(pool.length?<div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:12}}>{pool.map(chip)}</div>:<div style={{color:C.muted,fontSize:13,marginBottom:12}}>כדי לסנן לפי כיתה או שכבה, צריך להעלות קודם את רשימת התלמידים.</div>)}
+      {type!=="school"&&<div style={{fontSize:12,color:C.muted,marginBottom:12}}>הדוח יכלול רק שיחות של תלמידים מהכיתות שנבחרו (לפי התאמה לרשימת התלמידים).</div>}
+      <div style={{display:"flex",gap:8}}><Btn full disabled={!ok||busy} onClick={run}>{busy?"⏳ מכין דוח...":"⬇️ הורדה"}</Btn><Btn ghost onClick={onClose}>ביטול</Btn></div>
+    </Modal>
+  );
+}
+
 function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
   const [rosterOpen,setRosterOpen]=useState(false);
   const [bcOpen,setBcOpen]=useState(false);
   const students=arr(priv?.students);
   const base=window.location.href.split("?")[0];
   useEffect(()=>{ if(priv&&!priv.jkey){ db.ensureJkey(hid,hkey).catch(()=>{}); } },[!!(priv&&priv.jkey)]);
+  useEffect(()=>{ if(priv&&!priv.code){ db.setCode(hid,hkey,String(1000+Math.floor(Math.random()*9000))).catch(()=>{}); } },[!!(priv&&priv.code)]);
+  const [newCode,setNewCode]=useState(""); const [repOpen,setRepOpen]=useState(false);
   const joinLink=`${base}?join=${hid}${priv?.jkey?`&j=${priv.jkey}`:""}`, parentLink=`${base}?h=${hid}`, adminLink=`${base}?hub=${hid}&k=${hkey}`;
   return(
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl",color:C.text}}>
@@ -1226,9 +1396,23 @@ function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
       </div></div>
       <div style={{maxWidth:520,margin:"0 auto",padding:"20px 16px"}}>
         <CopyRow color={C.primary} title="🔐 קישור ניהול שלך – לשמור!" sub="חזרה לעמוד הזה בכל זמן" link={adminLink} msg={`קישור ניהול – ${hub.name}\n${adminLink}`}/>
-        <CopyRow color={C.warm} title="👩‍🏫 קישור למורים ולמזכירות" sub="כל מורה נכנס, מצטרף ומקבל לוח משלו (אפשר לשנות שעות ולהוסיף הפסקות)" link={joinLink} msg={`שלום! 🙂\nנא להצטרף ליום ההורים (${fmtDate(hub.date)}) ולפתוח לוח שלכם בקישור:\n${joinLink}`}/>
+        <CopyRow color={C.warm} title="👩‍🏫 קישור למורים ולמזכירות" sub="כל מורה נכנס, מצטרף ומקבל לוח משלו (אפשר לשנות שעות ולהוסיף הפסקות)" link={joinLink} msg={`שלום! 🙂\nנא להצטרף ליום ההורים (${fmtDate(hub.date)}) ולפתוח לוח שלכם בקישור:\n${joinLink}\nהכניסה עם מספר הטלפון שלכם וקוד: ${priv?.code||""}`}/>
         <CopyRow color={C.accent} title="👨‍👩‍👧 קישור להורים (אחד לכולם)" sub="ההורה רואה את כל המורים, אצל מי הוזמן, ובוחר עוד" link={parentLink} msg={`*${hub.name}* 📅\nשלום רב,\nהגיע הזמן לשבת יחד! 🌱\nאפשר להירשם לשיחות עם המורים ביום ${fmtDate(hub.date)} בקישור:\n${parentLink}`}/>
+        <div style={{background:C.card,borderRadius:14,border:`1.5px solid ${C.border}`,padding:16,margin:"4px 0 12px"}}>
+          <div style={{fontWeight:800,fontSize:15,color:C.primary}}>🔑 קוד כניסה לצוות</div>
+          <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px"}}>אותו קוד לכל הצוות, יחד עם מספר הטלפון של כל אחד. הקוד נכלל בהודעת הוואטסאפ של קישור המורים.</div>
+          <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+            <div style={{fontSize:26,fontWeight:900,letterSpacing:4,color:C.warm,minWidth:90}}>{priv?.code||"..."}</div>
+            <input style={{...iStyle,width:120}} inputMode="numeric" placeholder="קוד חדש" value={newCode} onChange={e=>setNewCode(e.target.value.replace(/\s/g,""))}/>
+            <Btn sm ghost disabled={newCode.length<3} onClick={async()=>{ await db.setCode(hid,hkey,newCode); setNewCode(""); }}>שינוי קוד</Btn>
+          </div>
+        </div>
         <HubStaffCard hid={hid} staff={staff} classes={arr(hub.classes)}/>
+        <div style={{background:C.card,borderRadius:14,border:`1.5px solid ${C.border}`,padding:16,margin:"4px 0 12px"}}>
+          <div style={{fontWeight:800,fontSize:15,color:C.primary}}>📊 דוח מסכם</div>
+          <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px"}}>אקסל לכל בית הספר, לשכבה או לכיתות שתבחרי: סיכום לכל מורה (נרשמו, התקיימו, בוטלו, לא התקיימו), כל השיחות עם ההערות של המורים, פילוח לפי כיתה, ורשימת מי שלא נרשם.</div>
+          <Btn sm color={C.accent} disabled={!teachers.length} onClick={()=>setRepOpen(true)}>⬇️ הורדת דוח אקסל</Btn>
+        </div>
         <div style={{background:C.card,borderRadius:14,border:`1.5px solid ${C.border}`,padding:16,margin:"4px 0 12px"}}>
           <div style={{fontWeight:800,fontSize:15,color:C.primary}}>📣 הודעה למי שלא נרשם</div>
           <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px"}}>{students.length?`רשימת בית הספר: ${students.length} תלמידים${arr(hub.classes).length?" · כיתות: "+arr(hub.classes).join(", "):""}`:"כדי לדעת מי לא נרשם, יש להעלות רשימת תלמידים וטלפונים של כל בית הספר."}</div>
@@ -1237,6 +1421,7 @@ function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
             <Btn sm color={C.warm} disabled={!students.length} onClick={()=>setBcOpen(true)}>שלחי הודעה למי שלא נרשם</Btn>
           </div>
         </div>
+        {repOpen&&<ReportModal hub={hub} teachers={teachers} staff={staff} students={students} onClose={()=>setRepOpen(false)}/>}
         {rosterOpen&&<HubRosterModal hid={hid} hkey={hkey} jkey={priv?.jkey} onClose={()=>setRosterOpen(false)}/>}
         {bcOpen&&<HubBroadcast hid={hid} hub={hub} teachers={teachers} students={students} onClose={()=>setBcOpen(false)}/>}
         <h3 style={{margin:"20px 0 10px",color:C.primary}}>מורים שהצטרפו ({teachers.length})</h3>
@@ -1304,7 +1489,7 @@ function HubParent({hub,teachers}){
     (async()=>{ const h=await phoneHash(phone); const mc=h&&hub.roster?hub.roster[h]:null; if(!dead) setCls(mc?mc.split(","):[]); const out={}; for(const t of teachers) out[t.sid]=h?await db.isInvited(t.sid,h):false; if(!dead) setInv(out); })();
     return ()=>{dead=true;};
   },[step,ids]);
-  const isInv=t=>!!inv[t.sid]||!!(cls&&cls.some(c=>classMatch(t.classes,c)));
+  const isInv=t=>!!inv[t.sid];
   const sorted=[...teachers].sort((a,b)=>(isInv(b)?1:0)-(isInv(a)?1:0)||((b.role==="homeroom"?1:0)-(a.role==="homeroom"?1:0))||a.name.localeCompare(b.name,"he"));
   const summary=mine.slice().sort((a,b)=>toMin(a.start)-toMin(b.start));
   const waText=`*${hub.name}* 📅\n${fmtDate(hub.date)}\n${childName}\n\n`+summary.map(m=>`🕐 ${m.start}–${m.end} · ${m.teacher}${m.subject?" ("+m.subject+")":""}`).join("\n");
@@ -1338,7 +1523,7 @@ function HubParent({hub,teachers}){
           {cls&&cls.length>0&&<p style={{color:C.primary,fontSize:13,fontWeight:700,margin:"0 0 14px"}}>הכיתה של הילד/ה: {cls.join(", ")}</p>}
           {cls&&cls.length===0&&hub.roster&&<p style={{color:C.muted,fontSize:12,margin:"0 0 14px"}}>לא מצאנו את הטלפון ברשימת בית הספר, אבל אפשר להירשם לכל מורה.</p>}
           {teachers.length===0&&<div style={{background:C.card,borderRadius:14,border:`1.5px solid ${C.border}`,padding:28,textAlign:"center",color:C.muted}}>עדיין אין מורים. נסו שוב מאוחר יותר.</div>}
-          {sorted.map(t=><TeacherCard key={t.sid} t={t} invited={!!inv[t.sid]||!!(cls&&cls.some(c=>classMatch(t.classes,c)))} me={me} mine={mine.find(m=>m.sid===t.sid)} bookedElsewhere={mine} onBooked={b=>setMine(m=>[...m,b])} onCancel={async m=>{ try{ await db.cancelMine(m.sid,m.slotId); setMine(x=>x.filter(y=>y.sid!==m.sid)); }catch(e){ alert("הביטול נכשל, נסו שוב."); } }}/>)}
+          {sorted.map(t=><TeacherCard key={t.sid} t={t} invited={!!inv[t.sid]} me={me} mine={mine.find(m=>m.sid===t.sid)} bookedElsewhere={mine} onBooked={b=>setMine(m=>[...m,b])} onCancel={async m=>{ try{ await db.cancelMine(m.sid,m.slotId); setMine(x=>x.filter(y=>y.sid!==m.sid)); }catch(e){ alert("הביטול נכשל, נסו שוב."); } }}/>)}
           {summary.length>0&&<div style={{background:C.light,borderRadius:14,padding:16,marginTop:16}}>
             <div style={{fontWeight:800,color:C.primary,marginBottom:8}}>השעות שלכם ✅</div>
             {summary.map(m=><div key={m.sid} style={{fontSize:14,lineHeight:1.9}}>🕐 {m.start}–{m.end} · {m.teacher}{m.subject?` (${m.subject})`:""}</div>)}
@@ -1377,7 +1562,7 @@ export default function App(){
       try{
         const sn=await get(ref(_db,`private:${urlJoin}:J:${urlJ}`));
         const all=sn.exists()?arr(sn.val().students):[];
-        const mine=all.filter(st=>classMatch(staffPick.classes,st.class)).map(st=>({id:st.id,name:st.name,class:st.class,phone:(st.phones||[])[0]||"",phones:st.phones||[]}));
+        const mine=all.filter(st=>classMatch(staffPick.classes,st.class)).map(st=>({id:st.id,name:st.name,class:st.class,phone:(st.phones||[])[0]||"",phones:st.phones||[],inv:staffPick.role==="homeroom"}));
         setAutoSt(all.length?mine:null);
       }catch(e){ console.error(e); setAutoSt(null); }
     })();
@@ -1404,9 +1589,9 @@ export default function App(){
     if(urlHubAdmin) return <HubAdmin hid={urlHubAdmin} hkey={urlKey} hub={H.hub} priv={H.priv} teachers={H.teachers} staff={H.staff}/>;
     if(urlJoin){
       if(newData) return <SaveLinks data={newData} sessionId={newData.sid} adminKey={newData.adminKey} onDone={handleSaveDone}/>;
-      if(H.staff.length>0&&!staffPick) return <StaffPick hub={H.hub} staff={H.staff} onPick={setStaffPick}/>;
+      if(H.staff.length>0&&!staffPick) return H.staff.some(t=>t.ph)?<StaffLogin hid={urlJoin} hub={H.hub} staff={H.staff} onPick={setStaffPick}/>:<StaffPick hub={H.hub} staff={H.staff} onPick={setStaffPick}/>;
       if(staffPick&&autoSt===undefined) return <Center icon="📋" title="טוען את התלמידים שלך..."/>;
-      return <Setup hub={H.hub} hid={urlJoin} staff={staffPick} autoStudents={autoSt||null} onComplete={handleSetupComplete}/>;
+      return <Setup hub={H.hub} hid={urlJoin} staff={staffPick} autoStudents={autoSt||null} onBack={staffPick?()=>{ setStaffPick(null); setAutoSt(undefined); }:null} onComplete={handleSetupComplete}/>;
     }
     return <HubParent hub={H.hub} teachers={H.teachers}/>;
   }
