@@ -89,9 +89,14 @@ ${link}
 // private:SID:KEY      -> {students:[...]}  KEY is secret and lives only in the teacher's admin link
 const arr = x => Array.isArray(x) ? x.filter(Boolean) : Object.values(x||{});
 const codeHash = async (hid,c) => { const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("pdc:"+hid+":"+String(c||"").trim())); return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").slice(0,24); };
+const kidHash = async (name,cls) => { const k=nameKey(name), c=normClass(cls); if(!k||!c) return null; const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("pdk1:"+k+"|"+c)); return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").slice(0,24); };
+const inviteHashes = async students => { const out=[]; for(const st of (students||[]).filter(x=>x.inv!==false)){ for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) out.push(h); } const kh=await kidHash(st.name,st.class); if(kh) out.push(kh); } return [...new Set(out)]; };
 const secretKey = () => Array.from(crypto.getRandomValues(new Uint8Array(12))).map(b=>b.toString(36).padStart(2,"0")).join("").slice(0,20);
 const normPhone = p => { let d=String(p||"").replace(/\D/g,""); if(d.startsWith("972")) d="0"+d.slice(3); if(d.length===9&&!d.startsWith("0")) d="0"+d; return d; };
 const phoneHash = async p => { const n=normPhone(p); if(n.length<9) return null; const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("pd1:"+n)); return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("").slice(0,24); };
+const nameKey = x => String(x||"").toLowerCase().replace(/[׳'"״`]/g,"").replace(/[^\p{L}\p{N} ]/gu," ").split(/\s+/).filter(Boolean).sort().join(" ");
+// does this student already have a booking? by phone OR by (forgiving) name
+const kidBooked = (st,slots) => slots.some(sl=>sl.booking&&(nameKey(sl.booking.childName)===nameKey(st.name)||studentPhones(st).some(p=>normPhone(p)&&normPhone(p)===normPhone(sl.booking.phone))));
 const toIntl = p => { const n=normPhone(p); return n?"972"+n.slice(1):""; };
 const normClass = x => String(x||"").replace(/[\s'׳"״\-]/g,"");
 const classMatch = (tClasses,cls) => { const c=normClass(cls); return arr(tClasses).some(t=>{ const x=normClass(t); return x==="*"||x==="הכל"||x==="הכול"||x===c||(!!x&&!/\d$/.test(x)&&c.startsWith(x)); }); };
@@ -167,7 +172,7 @@ const db = {
     await set(ref(_db,`hubprivate:${h.hid}:${key}`),{created:new Date().toISOString()});
   },
   async joinHub(hid,d,classes,role){
-    const hashes=[]; for(const st of (d.students||[]).filter(x=>x.inv!==false)) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
+    const hashes=await inviteHashes(d.students);
     await set(ref(_db,`invite:${d.sid}`),{h:hashes.length?hashes:["-"]});
     await set(ref(_db,`hub:${hid}/teachers/${d.sid}`),{name:d.teacherName,subject:d.subject||"",role:role||"subject",classes:classes&&classes.length?classes:["*"]});
   },
@@ -182,7 +187,7 @@ const db = {
     return add.length?[...current,...add]:null;
   },
   async setInvite(sid,students){
-    const hashes=[]; for(const st of (students||[]).filter(x=>x.inv!==false)) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
+    const hashes=await inviteHashes(students);
     await set(ref(_db,`invite:${sid}`),{h:hashes.length?hashes:["-"]});
   },
   async setDelay(sid,min){
@@ -237,8 +242,8 @@ const db = {
     await remove(ref(_db,`book:${sid}:${slotId}`));
     await set(ref(_db,`session:${sid}/slots/${idx}/taken`),false);
   },
-  async isInvited(sid,hash){
-    try{ const s=await get(ref(_db,`invite:${sid}`)); return s.exists()&&arr(s.val().h).includes(hash); }catch(e){ return false; }
+  async isInvited(sid,hashes){
+    try{ const s=await get(ref(_db,`invite:${sid}`)); const hs=[].concat(hashes).filter(Boolean); return s.exists()&&hs.some(h=>arr(s.val().h).includes(h)); }catch(e){ return false; }
   },
   // Teacher saves: writes only what changed compared with what she sees, so parents' bookings are never overwritten.
   async saveChanges(sid,key,oldD,newD){
@@ -305,8 +310,8 @@ const exportHubReport = async (hub,teachers,staff,students,scope={type:"school"}
   const SL={arrived:"השיחה התקיימה",cancelled:"בוטלה",noshow:"לא התקיימה (לא הגיע/ה)",changed:"שונה שעה"};
   const inScope=cls=>{ if(scope.type==="school") return true; const c=normClass(cls); if(!c) return false; return scope.type==="grade"?scope.values.includes(gradeOf(c)):scope.values.map(normClass).includes(c); };
   const byPhone=new Map(), byName=new Map();
-  (students||[]).forEach(st=>{ studentPhones(st).forEach(p=>byPhone.set(normPhone(p),st)); byName.set(String(st.name||"").trim().toLowerCase(),st); });
-  const stOf=bk=>byPhone.get(normPhone(bk.phone))||byName.get(String(bk.childName||"").trim().toLowerCase())||null;
+  (students||[]).forEach(st=>{ studentPhones(st).forEach(p=>byPhone.set(normPhone(p),st)); byName.set(nameKey(st.name),st); });
+  const stOf=bk=>byPhone.get(normPhone(bk.phone))||byName.get(nameKey(bk.childName))||null;
   const wb=XLSX.utils.book_new(); const wide=(ws,w)=>{ ws["!cols"]=w.map(x=>({wch:x})); ws["!views"]=[{RTL:true}]; return ws; };
   const sum=[["מורה","מקצוע","שעות פנויות","נרשמו","התקיימו","בוטלו","לא התקיימו","ממתינים"]];
   const T={free:0,booked:0,arrived:0,cancelled:0,noshow:0,pending:0};
@@ -321,7 +326,7 @@ const exportHubReport = async (hub,teachers,staff,students,scope={type:"school"}
     if(free!=="") T.free+=free; T.booked+=bk.length; T.arrived+=c("arrived"); T.cancelled+=c("cancelled"); T.noshow+=c("noshow"); T.pending+=pend;
     bk.sort((a,b)=>toMin(a.start)-toMin(b.start)).forEach(x=>{
       all.push([t.name,`${x.start}–${x.end}`,x.booking.parentName||"",x.booking.phone||"",x.booking.childName||"",(stOf(x.booking)||{}).class||"",SL[x.status]||"נקבע",x.note||""]);
-      if(x.status!=="cancelled"){ regPhones.add(normPhone(x.booking.phone)); regKids.add(String(x.booking.childName||"").trim().toLowerCase()); }
+      if(x.status!=="cancelled"){ regPhones.add(normPhone(x.booking.phone)); regKids.add(nameKey(x.booking.childName)); }
     });
   }
   sum.push(["סה״כ","",scope.type==="school"?T.free:"",T.booked,T.arrived,T.cancelled,T.noshow,T.pending]);
@@ -332,7 +337,7 @@ const exportHubReport = async (hub,teachers,staff,students,scope={type:"school"}
   XLSX.utils.book_append_sheet(wb,wide(XLSX.utils.aoa_to_sheet(all),[22,14,18,14,18,8,22,30]),"כל השיחות");
   const scoped=(students||[]).filter(st=>inScope(st.class));
   if(scoped.length){
-    const isReg=st=>studentPhones(st).some(p=>regPhones.has(normPhone(p)))||regKids.has(String(st.name||"").trim().toLowerCase());
+    const isReg=st=>studentPhones(st).some(p=>regPhones.has(normPhone(p)))||regKids.has(nameKey(st.name));
     const byC={}; const un=[["שם התלמיד/ה","כיתה","טלפון הורה 1","טלפון הורה 2"]];
     scoped.forEach(st=>{ const k=st.class||"ללא כיתה"; const o=byC[k]||(byC[k]={n:0,r:0}); o.n++; if(isReg(st)) o.r++; else { const ps=studentPhones(st); un.push([st.name,st.class||"",ps[0]||"",ps[1]||""]); } });
     const cls=[["כיתה","תלמידים","נרשמו","לא נרשמו","אחוז נרשמו"]];
@@ -394,7 +399,7 @@ const exportXLSX = async (data) => {
   XLSX.utils.book_append_sheet(wb,ws1,"לוח שעות");
   if(data.students?.length){
     const regNames=data.slots.filter(s=>s.booking).map(s=>s.booking.childName.trim().toLowerCase());
-    const unreg=data.students.filter(s=>!regNames.includes(s.name.trim().toLowerCase()));
+    const unreg=data.students.filter(s=>!kidBooked(s,data.slots));
     const rows2=[["תלמידים שלא נרשמו"],[],["שם תלמיד","טלפון הורה"],...unreg.map(s=>[s.name,s.phone||""])];
     const ws2=XLSX.utils.aoa_to_sheet(rows2);
     ws2["!cols"]=[{wch:22},{wch:16}];
@@ -502,7 +507,7 @@ function Welcome({onStart,onHub}){
 function SaveLinks({data,sessionId,adminKey,onDone}){
   const baseUrl=window.location.href.split("?")[0];
   const adminLink=`${baseUrl}?admin=${sessionId}&k=${adminKey}`;
-  const parentLink=`${baseUrl}?s=${sessionId}`;
+  const parentLink=data.hid?`${baseUrl}?h=${data.hid}`:`${baseUrl}?s=${sessionId}`;
   const [copiedA,setCopiedA]=useState(false);
   const [copiedP,setCopiedP]=useState(false);
 
@@ -544,7 +549,7 @@ function SaveLinks({data,sessionId,adminKey,onDone}){
             <span style={{fontSize:20}}>👪</span>
             <div>
               <div style={{fontWeight:800,fontSize:15,color:C.text}}>קישור להורים</div>
-              <div style={{fontSize:12,color:C.muted}}>שלח/י לאחר מכן דרך לוח הניהול</div>
+              <div style={{fontSize:12,color:C.muted}}>{data.hid?"הקישור הכללי של בית הספר: ההורה רואה את כל המורים":"שלח/י לאחר מכן דרך לוח הניהול"}</div>
             </div>
           </div>
           <div style={{background:C.bg,borderRadius:8,padding:"8px 12px",fontSize:11,color:C.muted,wordBreak:"break-all",direction:"ltr",marginBottom:10}}>{parentLink}</div>
@@ -831,7 +836,7 @@ function SlotModal({slot,allSlots,onClose,onSave}){
 // ── SHARE MODAL ───────────────────────────────────────────────────────────────
 function ShareModal({data,sessionId,onClose}){
   const baseUrl=window.location.href.split("?")[0];
-  const link=`${baseUrl}?s=${sessionId}`;
+  const link=data.hid?`${baseUrl}?h=${data.hid}`:`${baseUrl}?s=${sessionId}`;
   const [msg,setMsg]=useState(defaultInvite(data.teacherName,data.subject,data.date,data.duration,link));
   const [editing,setEditing]=useState(false);
   const [copied,setCopied]=useState(false);
@@ -861,7 +866,7 @@ function RemindersModal({data,sessionId,onClose}){
   const link=data.hid?`${baseUrl}?h=${data.hid}`:`${baseUrl}?s=${sessionId}`;
   const regWithPhone=data.slots.filter(s=>s.booking?.phone&&s.type!=="break");
   const regNames=data.slots.filter(s=>s.booking).map(s=>s.booking.childName.trim().toLowerCase());
-  const unreg=(data.students||[]).filter(s=>s.inv!==false&&!regNames.includes(s.name.trim().toLowerCase()));
+  const unreg=(data.students||[]).filter(s=>s.inv!==false&&!kidBooked(s,data.slots));
   const unregWithPhone=unreg.filter(s=>s.phone);
   const unregNoPhone=unreg.filter(s=>!s.phone);
   const toIntl=p=>{ const n=p.replace(/[-\s]/g,""); return n.startsWith("0")?"972"+n.slice(1):n; };
@@ -953,8 +958,8 @@ function HubBroadcast({hid,hub,teachers,students,onClose}){
   const [copied,setCopied]=useState(false);
   useEffect(()=>{ let dead=false; db.scanBookings(teachers).then(r=>{ if(!dead) setRows(r); }).catch(()=>{ if(!dead) setRows([]); }); return ()=>{dead=true;}; },[]);
   const phones=new Set((rows||[]).map(r=>normPhone(r.booking.phone)));
-  const kids=new Set((rows||[]).map(r=>r.booking.childName.trim().toLowerCase()));
-  const unreg=(students||[]).filter(st=>!studentPhones(st).some(p=>phones.has(normPhone(p)))&&!kids.has(st.name.trim().toLowerCase()));
+  const kids=new Set((rows||[]).map(r=>nameKey(r.booking.childName)));
+  const unreg=(students||[]).filter(st=>!studentPhones(st).some(p=>phones.has(normPhone(p)))&&!kids.has(nameKey(st.name)));
   const withPhone=unreg.filter(x=>studentPhones(x).some(p=>normPhone(p).length>=9)), noPhone=unreg.filter(x=>!studentPhones(x).some(p=>normPhone(p).length>=9));
   return(
     <Modal onClose={onClose} wide>
@@ -1137,7 +1142,7 @@ function Dashboard({data,sessionId,adminKey}){
   const pending=booked.filter(s=>!s.status);
   const free=data.slots.filter(s=>s.type==="free"&&!s.booking);
   const regNames=booked.map(s=>s.booking.childName.trim().toLowerCase());
-  const unregistered=(data.students||[]).filter(s=>s.inv!==false&&!regNames.includes(s.name.trim().toLowerCase()));
+  const unregistered=(data.students||[]).filter(s=>s.inv!==false&&!kidBooked(s,data.slots));
   const rClasses=[...new Set((data.students||[]).map(x=>x.class).filter(Boolean))].sort();
   const shown=(data.students||[]).filter(x=>(!rc||x.class===rc)&&(!rq.trim()||x.name.includes(rq.trim())));
   const rlink=data.hid?`${window.location.href.split("?")[0]}?h=${data.hid}`:`${window.location.href.split("?")[0]}?s=${sessionId}`;
@@ -1306,8 +1311,8 @@ function Dashboard({data,sessionId,adminKey}){
                 </div>
                 <div style={{display:"flex",flexDirection:"column",gap:6}}>
                   {shown.map(st=>{
-                    const isReg=regNames.includes(st.name.trim().toLowerCase());
-                    const slot=isReg?data.slots.find(sl=>sl.booking?.childName.trim().toLowerCase()===st.name.trim().toLowerCase()):null;
+                    const isReg=kidBooked(st,data.slots);
+                    const slot=isReg?data.slots.find(sl=>sl.booking&&(nameKey(sl.booking.childName)===nameKey(st.name)||studentPhones(st).some(p=>normPhone(p)&&normPhone(p)===normPhone(sl.booking.phone)))):null;
                     const on=st.inv!==false; const ph=(st.phones&&st.phones[0])||st.phone||"";
                     const wmsg=`שלום 🙂 כאן ${data.teacherName}${data.subject?" ("+data.subject+")":""}. אשמח לשוחח איתכם על ${st.name} ביום ההורים (${fmtDate(data.date)}). לקביעת שיחה: ${rlink}`;
                     return(
@@ -1520,7 +1525,7 @@ function TeacherCard({t,invited,me,mine,onBooked,onCancel,bookedElsewhere}){
 
 function HubParent({hub,teachers}){
   const saved=(()=>{ try{ return JSON.parse(localStorage.getItem("pd_me_"+hub.name)||"{}"); }catch(e){ return {}; } })();
-  const [parentName,setParentName]=useState(saved.parentName||""); const [phone,setPhone]=useState(saved.phone||""); const [childName,setChildName]=useState(saved.childName||"");
+  const [parentName,setParentName]=useState(saved.parentName||""); const [phone,setPhone]=useState(saved.phone||""); const [childName,setChildName]=useState(saved.childName||""); const [pcls,setPcls]=useState(saved.pcls||"");
   const [step,setStep]=useState("form");
   const [loadingMine,setLoadingMine]=useState(false);
   const [inv,setInv]=useState({});
@@ -1532,7 +1537,7 @@ function HubParent({hub,teachers}){
   useEffect(()=>{
     if(step!=="list") return;
     let dead=false;
-    (async()=>{ const h=await phoneHash(phone); const mc=h&&hub.roster?hub.roster[h]:null; if(!dead) setCls(mc?mc.split(","):[]); const out={}; for(const t of teachers) out[t.sid]=h?await db.isInvited(t.sid,h):false; if(!dead) setInv(out); })();
+    (async()=>{ const h=await phoneHash(phone); const kh=await kidHash(childName,pcls); const mc=h&&hub.roster?hub.roster[h]:null; if(!dead) setCls(mc?mc.split(","):[]); const out={}; for(const t of teachers) out[t.sid]=(h||kh)?await db.isInvited(t.sid,[h,kh]):false; if(!dead) setInv(out); })();
     return ()=>{dead=true;};
   },[step,ids]);
   const isInv=t=>!!inv[t.sid];
@@ -1553,9 +1558,10 @@ function HubParent({hub,teachers}){
             <div><Lbl>שם ההורה *</Lbl><input style={iStyle} value={parentName} onChange={e=>setParentName(e.target.value)} placeholder="שם מלא..."/></div>
             <div><Lbl>מספר פלאפון *</Lbl><input style={iStyle} type="tel" value={phone} onChange={e=>setPhone(e.target.value)} placeholder="050-0000000"/></div>
             <div><Lbl>שם הילד/ה *</Lbl><input style={iStyle} value={childName} onChange={e=>setChildName(e.target.value)} placeholder="שם הילד/ה..."/></div>
+            {arr(hub.classes).length>0&&<div><Lbl>כיתה</Lbl><select style={iStyle} value={pcls} onChange={e=>setPcls(e.target.value)}><option value="">בחרו כיתה...</option>{arr(hub.classes).map(c=><option key={c} value={c}>{c}</option>)}</select><div style={{fontSize:11,color:C.muted,marginTop:4}}>הכיתה עוזרת לנו לזהות מי הזמין אתכם, גם אם הטלפון שונה מהרשום בבית הספר.</div></div>}
           </div>
           <Btn full disabled={!canNext||loadingMine} onClick={async()=>{
-            try{ localStorage.setItem("pd_me_"+hub.name,JSON.stringify({parentName,phone,childName})); }catch(e){}
+            try{ localStorage.setItem("pd_me_"+hub.name,JSON.stringify({parentName,phone,childName,pcls})); }catch(e){}
             setLoadingMine(true);
             try{ const all=await db.scanBookings(teachers); const n=normPhone(phone); setMine(all.filter(r=>normPhone(r.booking.phone)===n).map(r=>({sid:r.sid,teacher:r.teacher,subject:r.subject,slotId:r.slotId,start:r.start,end:r.end}))); }catch(e){ console.error(e); }
             setLoadingMine(false); setStep("list");
