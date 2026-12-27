@@ -116,6 +116,24 @@ function parseRosterRows(rows){
     return {id:"r"+k,name:t[0],class:rest[0]||"",phones,parent:""};
   }).filter(Boolean);
 }
+// Staff list: from a file/sheet with headers (שם, תפקיד, מקצוע, כיתות) or from text lines "שם, מקצוע, כיתות"
+function parseStaffRows(rows){
+  const cell=c=>String(c==null?"":c).trim();
+  const clsOf=t=>{ const x=cell(t); return /כל/.test(x)?["*"]:x.split(/[\s,;،]+/).filter(Boolean); };
+  const mk=(name,role,subject,classes)=>{
+    const home=/מחנ/.test(role)||/מחנ/.test(subject);
+    const sub=subject&&!/^מחנ/.test(subject)?subject:"";
+    const cl=classes.length?classes:["*"];
+    return {name,role:home?"homeroom":"subject",subject:sub||(home?("מחנך/ת "+cl.filter(c=>c!=="*").join(", ")).trim():""),classes:cl};
+  };
+  const hi=rows.findIndex(r=>r.some(c=>/^שם/.test(cell(c)))&&r.some(c=>/כיתה|כיתות|שכבה/.test(cell(c))));
+  if(hi>=0){
+    const H=rows[hi].map(cell);
+    const iN=H.findIndex(h=>/^שם/.test(h)), iR=H.findIndex(h=>/תפקיד|סוג/.test(h)), iS=H.findIndex(h=>/מקצוע/.test(h)), iC=H.findIndex(h=>/כיתה|כיתות|שכבה/.test(h));
+    return rows.slice(hi+1).map(r=>{ const name=cell(r[iN]); if(!name) return null; return mk(name,iR>=0?cell(r[iR]):"",iS>=0?cell(r[iS]):"",iC>=0?clsOf(r[iC]):[]); }).filter(Boolean);
+  }
+  return rows.map(r=>{ const t=r.map(cell); if(!t[0]) return null; return mk(t[0],"",t[1]||"",clsOf(t.slice(2).join(" "))); }).filter(Boolean);
+}
 const PLACEHOLDER = {parentName:"נרשם/ה",phone:"",childName:""};
 
 const splitSession = d => ({
@@ -145,25 +163,29 @@ const db = {
     await set(ref(_db,`hub:${h.hid}`),{name:h.name,date:h.date,startTime:h.startTime,endTime:h.endTime,duration:h.duration});
     await set(ref(_db,`hubprivate:${h.hid}:${key}`),{created:new Date().toISOString()});
   },
-  async joinHub(hid,d,classes){
-    const hashes=[]; for(const st of (d.students||[])){ const h=await phoneHash(st.phone); if(h) hashes.push(h); }
+  async joinHub(hid,d,classes,role){
+    const hashes=[]; for(const st of (d.students||[])) for(const ph of studentPhones(st)){ const h=await phoneHash(ph); if(h) hashes.push(h); }
     await set(ref(_db,`invite:${d.sid}`),{h:hashes.length?hashes:["-"]});
-    await set(ref(_db,`hub:${hid}/teachers/${d.sid}`),{name:d.teacherName,subject:d.subject||"",classes:classes&&classes.length?classes:["*"]});
+    await set(ref(_db,`hub:${hid}/teachers/${d.sid}`),{name:d.teacherName,subject:d.subject||"",role:role||"subject",classes:classes&&classes.length?classes:["*"]});
   },
   async setDelay(sid,min){
     if(min>0) await set(ref(_db,`session:${sid}/delay`),{min,at:Date.now()});
     else await remove(ref(_db,`session:${sid}/delay`));
   },
-  async saveHubRoster(hid,key,students){
+  async saveHubRoster(hid,key,students,jkey){
     const roster={};
     for(const st of students){ const c=normClass(st.class); if(!c) continue;
       for(const ph of st.phones||[]){ const h=await phoneHash(ph); if(!h) continue; const cs=new Set((roster[h]||"").split(",").filter(Boolean)); cs.add(c); roster[h]=[...cs].join(","); } }
     const classes=[...new Set(students.map(x=>normClass(x.class)).filter(Boolean))].sort();
+    let jk=jkey; if(!jk){ jk=secretKey(); await set(ref(_db,`hubprivate:${hid}:${key}/jkey`),jk); }
+    // copy for the staff (read with the join-link secret) so every teacher gets the students of his own classes automatically
+    await set(ref(_db,`private:${hid}:J:${jk}`),{students:students.map(x=>({id:x.id,name:x.name,class:x.class||"",phones:(x.phones||[]).slice(0,4)}))});
     await set(ref(_db,`hubprivate:${hid}:${key}/students`),students);
     if(Object.keys(roster).length) await set(ref(_db,`hub:${hid}/roster`),roster); else await remove(ref(_db,`hub:${hid}/roster`));
     if(classes.length) await set(ref(_db,`hub:${hid}/classes`),classes); else await remove(ref(_db,`hub:${hid}/classes`));
   },
-  async addStaff(hid,list){ await Promise.all(list.map(t=>set(ref(_db,`hub:${hid}/staff/${uid()}${uid()}`),{name:t.name,subject:t.subject||"",classes:t.classes.length?t.classes:["*"]}))); },
+  async addStaff(hid,list){ await Promise.all(list.map(t=>set(ref(_db,`hub:${hid}/staff/${uid()}${uid()}`),{name:t.name,role:t.role||"subject",subject:t.subject||"",classes:t.classes.length?t.classes:["*"]}))); },
+  async ensureJkey(hid,key){ await set(ref(_db,`hubprivate:${hid}:${key}/jkey`),secretKey()); },
   async removeStaff(hid,id){ await remove(ref(_db,`hub:${hid}/staff/${id}`)); },
   async claimStaff(hid,id,sid){ const r=await runTransaction(ref(_db,`hub:${hid}/staff/${id}/sid`),c=>c?undefined:sid); return r.committed; },
   // every booking of every teacher in the hub (used for "my appointments" and for finding who did not register)
@@ -513,7 +535,7 @@ function StudentRoster({onDone}){
 }
 
 // ── SETUP ─────────────────────────────────────────────────────────────────────
-function Setup({onComplete,hub,hid,staff}){
+function Setup({onComplete,hub,hid,staff,autoStudents}){
   const [name,setName]=useState(staff?.name||""); const [subject,setSubject]=useState(staff?.subject||"");
   const [date,setDate]=useState(hub?.date||""); const [start,setStart]=useState(hub?.startTime||"08:00");
   const [end,setEnd]=useState(hub?.endTime||"14:00"); const [dur,setDur]=useState(hub?.duration||10);
@@ -528,7 +550,7 @@ function Setup({onComplete,hub,hid,staff}){
     const slots=genSlots(start,end,dur);
     const key=secretKey();
     const d={teacherName:name.trim(),subject,date,startTime:start,endTime:end,duration:dur,slots,students,sid};
-    try{ await db.createSession(d,key); if(hid) await db.joinHub(hid,d,staff?arr(staff.classes):null); }
+    try{ await db.createSession(d,key); if(hid) await db.joinHub(hid,d,staff?arr(staff.classes):null,staff?.role); }
     catch(e){ console.error(e); alert("לא הצלחנו לשמור. בדקי חיבור לאינטרנט ונסי שוב."); setSaving(false); return; }
     onComplete({...d,adminKey:key});
     setSaving(false);
@@ -572,7 +594,7 @@ function Setup({onComplete,hub,hid,staff}){
                 ))}
               </div>
             </div>
-            <Btn disabled={!canNext} onClick={()=>setStep("students")} full style={{fontSize:15,padding:"12px",marginTop:4}}>המשך לרשימת תלמידים →</Btn>
+            <Btn disabled={!canNext||saving} onClick={()=>autoStudents?go(autoStudents):setStep("students")} full style={{fontSize:15,padding:"12px",marginTop:4}}>{autoStudents?(saving?"⏳ יוצר לוח...":`יצירת הלוח (${autoStudents.length} תלמידים שלך) ←`):"המשך לרשימת תלמידים →"}</Btn>
           </div>
         )}
 
@@ -852,7 +874,7 @@ function HubBroadcast({hid,hub,teachers,students,onClose}){
   );
 }
 
-function HubRosterModal({hid,hkey,onClose}){
+function HubRosterModal({hid,hkey,jkey,onClose}){
   const [text,setText]=useState(""); const [students,setStudents]=useState(null); const [err,setErr]=useState(""); const [busy,setBusy]=useState(false);
   const fromRows=rows=>{ const st=parseRosterRows(rows); setStudents(st); setErr(st.length?"":"לא זוהו תלמידים. בדקי את הפורמט."); };
   const fromText=t=>{ setText(t); fromRows(t.split("\n").map(l=>l.split(/\t|,/))); };
@@ -866,7 +888,7 @@ function HubRosterModal({hid,hkey,onClose}){
   };
   const byClass=students?Object.entries(students.reduce((m,x)=>{ const k=x.class||"ללא כיתה"; m[k]=(m[k]||0)+1; return m; },{})):[];
   const noPhone=students?students.filter(x=>!x.phones.length).length:0;
-  const save=async()=>{ setBusy(true); try{ await db.saveHubRoster(hid,hkey,students); onClose(); }catch(e){ console.error(e); alert("השמירה נכשלה."); setBusy(false); } };
+  const save=async()=>{ setBusy(true); try{ await db.saveHubRoster(hid,hkey,students,jkey); onClose(); }catch(e){ console.error(e); alert("השמירה נכשלה."); setBusy(false); } };
   return(
     <Modal wide onClose={onClose}>
       <h3 style={{margin:"0 0 4px",color:C.primary}}>📋 רשימת תלמידים של בית הספר</h3>
@@ -883,27 +905,42 @@ function HubRosterModal({hid,hkey,onClose}){
 }
 
 function HubStaffCard({hid,staff,classes}){
-  const [text,setText]=useState(""); const [busy,setBusy]=useState(false);
-  const parse=t=>t.split("\n").map(l=>l.trim()).filter(Boolean).map(l=>{
-    const p=l.split(",").map(x=>x.trim()); const rest=p.slice(2).join(" ");
-    const cl=/כל/.test(rest)?["*"]:rest.split(/[\s;،]+/).filter(Boolean);
-    return {name:p[0],subject:p[1]||"",classes:cl};
-  }).filter(x=>x.name);
-  const add=async()=>{ const list=parse(text); if(!list.length) return; setBusy(true); try{ await db.addStaff(hid,list); setText(""); }catch(e){ alert("השמירה נכשלה."); } setBusy(false); };
+  const [text,setText]=useState(""); const [fileList,setFileList]=useState(null); const [busy,setBusy]=useState(false); const [err,setErr]=useState("");
+  const textList=parseStaffRows(text.split("\n").map(l=>l.trim()).filter(Boolean).map(l=>l.split(",")));
+  const list=fileList||textList;
+  const onFile=async e=>{
+    const f=e.target.files[0]; if(!f) return; setErr("");
+    try{ const XLSX=await import("xlsx"); const wb=XLSX.read(await f.arrayBuffer(),{type:"array"});
+      const l=parseStaffRows(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:false,defval:""}));
+      setFileList(l); if(!l.length) setErr("לא זוהו מורים. בדקי את הכותרות (שם, תפקיד, מקצוע, כיתות)."); }
+    catch(x){ console.error(x); setErr("לא הצלחנו לקרוא את הקובץ."); }
+  };
+  const template=async()=>{ const XLSX=await import("xlsx");
+    const ws=XLSX.utils.aoa_to_sheet([["שם","תפקיד","מקצוע","כיתות"],["רונית כהן","מחנך","","ז1"],["דנה לוי","מחנך","","ז2"],["אבי מזרחי","מקצועי","מתמטיקה","ז1 ז2"],["מזכירות","מקצועי","תשלומי הורים","כל הכיתות"]]);
+    ws["!cols"]=[{wch:18},{wch:10},{wch:16},{wch:14}]; const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,ws,"מורים"); XLSX.writeFile(wb,"תבנית מורים.xlsx"); };
+  const add=async()=>{ if(!list.length) return; setBusy(true); try{ await db.addStaff(hid,list); setText(""); setFileList(null); }catch(e){ alert("השמירה נכשלה."); } setBusy(false); };
   return(
     <div style={{background:C.card,borderRadius:14,border:`1.5px solid ${C.border}`,padding:16,margin:"4px 0 12px"}}>
       <div style={{fontWeight:800,fontSize:15,color:C.primary}}>👩‍🏫 רשימת מורים וכיתות</div>
-      <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px"}}>המורים בוחרים את השמם מהרשימה כשהם מצטרפים. ההורה רואה ⭐ אצל מי שמלמד את הכיתה של הילד.{classes.length?` כיתות ברשימה: ${classes.join(", ")}`:""}</div>
+      <div style={{fontSize:12,color:C.muted,margin:"2px 0 10px",lineHeight:1.6}}>המורים בוחרים את שמם מהרשימה כשהם מצטרפים, ומקבלים אוטומטית את התלמידים של הכיתות שלהם. <b>מחנך</b> רואה את כיתתו. <b>מקצועי</b> רואה את כל הכיתות שהוא מלמד.{classes.length?` כיתות ברשימה: ${classes.join(", ")}`:""}</div>
       {staff.length>0&&<div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:10}}>
         {staff.map(t=><div key={t.id} style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",borderRadius:9,border:`1.5px solid ${C.border}`}}>
-          <div style={{flex:1,minWidth:0}}><div style={{fontWeight:700,fontSize:14}}>{t.name}{t.subject?` · ${t.subject}`:""}</div><div style={{fontSize:12,color:C.muted}}>{arr(t.classes).includes("*")?"כל הכיתות":arr(t.classes).join(", ")}</div></div>
+          <div style={{flex:1,minWidth:0}}><div style={{fontWeight:700,fontSize:14}}>{t.name}{t.subject?` · ${t.subject}`:""}</div><div style={{fontSize:12,color:C.muted}}>{t.role==="homeroom"?"מחנך/ת · ":"מקצועי/ת · "}{arr(t.classes).includes("*")?"כל הכיתות":arr(t.classes).join(", ")}</div></div>
           <Tag color={t.sid?C.accent:C.muted}>{t.sid?"הצטרף/ה":"טרם"}</Tag>
           <button onClick={()=>{ if(window.confirm("למחוק את "+t.name+" מהרשימה?")) db.removeStaff(hid,t.id); }} style={{background:"none",border:"none",color:C.danger,cursor:"pointer",fontSize:16}}>✕</button>
         </div>)}
       </div>}
-      <textarea value={text} onChange={e=>setText(e.target.value)} placeholder={"רונית כהן, מחנכת, ז1\nאבי לוי, מתמטיקה, ז1 ז2\nמזכירות, תשלומי הורים, כל הכיתות"} style={{...iStyle,height:90,resize:"vertical",fontSize:13,marginBottom:8}}/>
-      <div style={{fontSize:11,color:C.muted,marginBottom:8}}>שורה לכל מורה: שם, מקצוע, כיתות (עם רווח ביניהן). "כל הכיתות" למי שמלמד את כולם. אפשר גם "ז" לכל שכבת ז׳.</div>
-      <Btn sm disabled={busy||!text.trim()} onClick={add}>{busy?"⏳":"➕ הוספה לרשימה"}</Btn>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:8,alignItems:"center"}}>
+        <input type="file" accept=".xlsx,.xls,.csv" onChange={onFile} style={{fontSize:13,maxWidth:"100%"}}/>
+        <Btn sm ghost onClick={template}>⬇️ הורדת תבנית אקסל</Btn>
+      </div>
+      <textarea value={text} onChange={e=>{ setText(e.target.value); setFileList(null); }} placeholder={"או להדביק, שורה לכל מורה:\nרונית כהן, מחנך ז1, ז1\nאבי לוי, מתמטיקה, ז1 ז2"} style={{...iStyle,height:80,resize:"vertical",fontSize:13,marginBottom:8}}/>
+      {err&&<div style={{color:C.danger,fontSize:13,marginBottom:6}}>{err}</div>}
+      {list.length>0&&<div style={{background:C.light,borderRadius:9,padding:"8px 12px",fontSize:13,marginBottom:8,lineHeight:1.7}}>
+        נמצאו {list.length} מורים: {list.filter(x=>x.role==="homeroom").length} מחנכים, {list.filter(x=>x.role!=="homeroom").length} מקצועיים<br/>
+        <span style={{color:C.muted,fontSize:12}}>{list.slice(0,4).map(x=>x.name).join(", ")}{list.length>4?"…":""}</span>
+      </div>}
+      <Btn sm disabled={busy||!list.length} onClick={add}>{busy?"⏳":`➕ הוספה לרשימה${list.length?` (${list.length})`:""}`}</Btn>
     </div>
   );
 }
@@ -1179,7 +1216,8 @@ function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
   const [bcOpen,setBcOpen]=useState(false);
   const students=arr(priv?.students);
   const base=window.location.href.split("?")[0];
-  const joinLink=`${base}?join=${hid}`, parentLink=`${base}?h=${hid}`, adminLink=`${base}?hub=${hid}&k=${hkey}`;
+  useEffect(()=>{ if(priv&&!priv.jkey){ db.ensureJkey(hid,hkey).catch(()=>{}); } },[!!(priv&&priv.jkey)]);
+  const joinLink=`${base}?join=${hid}${priv?.jkey?`&j=${priv.jkey}`:""}`, parentLink=`${base}?h=${hid}`, adminLink=`${base}?hub=${hid}&k=${hkey}`;
   return(
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl",color:C.text}}>
       <div style={{background:GRAD,padding:"14px 20px"}}><div style={{maxWidth:520,margin:"0 auto"}}>
@@ -1199,7 +1237,7 @@ function HubAdmin({hid,hkey,hub,teachers,staff,priv}){
             <Btn sm color={C.warm} disabled={!students.length} onClick={()=>setBcOpen(true)}>שלחי הודעה למי שלא נרשם</Btn>
           </div>
         </div>
-        {rosterOpen&&<HubRosterModal hid={hid} hkey={hkey} onClose={()=>setRosterOpen(false)}/>}
+        {rosterOpen&&<HubRosterModal hid={hid} hkey={hkey} jkey={priv?.jkey} onClose={()=>setRosterOpen(false)}/>}
         {bcOpen&&<HubBroadcast hid={hid} hub={hub} teachers={teachers} students={students} onClose={()=>setBcOpen(false)}/>}
         <h3 style={{margin:"20px 0 10px",color:C.primary}}>מורים שהצטרפו ({teachers.length})</h3>
         <div style={{display:"flex",flexDirection:"column",gap:8}}>
@@ -1267,7 +1305,7 @@ function HubParent({hub,teachers}){
     return ()=>{dead=true;};
   },[step,ids]);
   const isInv=t=>!!inv[t.sid]||!!(cls&&cls.some(c=>classMatch(t.classes,c)));
-  const sorted=[...teachers].sort((a,b)=>(isInv(b)?1:0)-(isInv(a)?1:0)||a.name.localeCompare(b.name,"he"));
+  const sorted=[...teachers].sort((a,b)=>(isInv(b)?1:0)-(isInv(a)?1:0)||((b.role==="homeroom"?1:0)-(a.role==="homeroom"?1:0))||a.name.localeCompare(b.name,"he"));
   const summary=mine.slice().sort((a,b)=>toMin(a.start)-toMin(b.start));
   const waText=`*${hub.name}* 📅\n${fmtDate(hub.date)}\n${childName}\n\n`+summary.map(m=>`🕐 ${m.start}–${m.end} · ${m.teacher}${m.subject?" ("+m.subject+")":""}`).join("\n");
   return(
@@ -1330,6 +1368,20 @@ export default function App(){
   const [phase,setPhase]=useState(hubId?"hub":liveSid?"live":"welcome");
   const [newData,setNewData]=useState(null);
   const [staffPick,setStaffPick]=useState(null);
+  const urlJ=params.get("j");
+  const [autoSt,setAutoSt]=useState(undefined); // undefined = loading, null = none, array = students of this teacher's classes
+  useEffect(()=>{
+    if(!staffPick) return;
+    (async()=>{
+      if(!urlJ||!urlJoin){ setAutoSt(null); return; }
+      try{
+        const sn=await get(ref(_db,`private:${urlJoin}:J:${urlJ}`));
+        const all=sn.exists()?arr(sn.val().students):[];
+        const mine=all.filter(st=>classMatch(staffPick.classes,st.class)).map(st=>({id:st.id,name:st.name,class:st.class,phone:(st.phones||[])[0]||"",phones:st.phones||[]}));
+        setAutoSt(all.length?mine:null);
+      }catch(e){ console.error(e); setAutoSt(null); }
+    })();
+  },[staffPick]);
   const handleSetupComplete=d=>{ setNewData(d); setPhase("savelinks"); };
   const handleSaveDone=()=>{ window.location.href=`${window.location.href.split("?")[0]}?admin=${newData.sid}&k=${newData.adminKey}`; };
 
@@ -1353,7 +1405,8 @@ export default function App(){
     if(urlJoin){
       if(newData) return <SaveLinks data={newData} sessionId={newData.sid} adminKey={newData.adminKey} onDone={handleSaveDone}/>;
       if(H.staff.length>0&&!staffPick) return <StaffPick hub={H.hub} staff={H.staff} onPick={setStaffPick}/>;
-      return <Setup hub={H.hub} hid={urlJoin} staff={staffPick} onComplete={handleSetupComplete}/>;
+      if(staffPick&&autoSt===undefined) return <Center icon="📋" title="טוען את התלמידים שלך..."/>;
+      return <Setup hub={H.hub} hid={urlJoin} staff={staffPick} autoStudents={autoSt||null} onComplete={handleSetupComplete}/>;
     }
     return <HubParent hub={H.hub} teachers={H.teachers}/>;
   }
