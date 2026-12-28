@@ -186,6 +186,9 @@ const db = {
     const add=all.filter(st=>classMatch(t.classes,st.class)&&!have.has(key(st))).map(st=>({id:st.id,name:st.name,class:st.class||"",phone:(st.phones||[])[0]||"",phones:st.phones||[],inv:t.role==="homeroom"}));
     return add.length?[...current,...add]:null;
   },
+  // lets a staff member who logs in again (phone + code) get back to her own board
+  async saveTeacherKey(hid,jk,staffId,sid,key){ await set(ref(_db,`private:${hid}:J:${jk}/tk/${staffId}`),{sid,key}); },
+  async getTeacherKey(hid,jk,staffId){ try{ const s=await get(ref(_db,`private:${hid}:J:${jk}/tk/${staffId}`)); return s.exists()?s.val():null; }catch(e){ return null; } },
   async setInvite(sid,students){
     const hashes=await inviteHashes(students);
     await set(ref(_db,`invite:${sid}`),{h:hashes.length?hashes:["-"]});
@@ -201,7 +204,7 @@ const db = {
     const classes=[...new Set(students.map(x=>normClass(x.class)).filter(Boolean))].sort();
     let jk=jkey; if(!jk){ jk=secretKey(); await set(ref(_db,`hubprivate:${hid}:${key}/jkey`),jk); }
     // copy for the staff (read with the join-link secret) so every teacher gets the students of his own classes automatically
-    await set(ref(_db,`private:${hid}:J:${jk}`),{students:students.map(x=>({id:x.id,name:x.name,class:x.class||"",phones:(x.phones||[]).slice(0,4)}))});
+    await set(ref(_db,`private:${hid}:J:${jk}/students`),students.map(x=>({id:x.id,name:x.name,class:x.class||"",phones:(x.phones||[]).slice(0,4)})));
     await set(ref(_db,`hubprivate:${hid}:${key}/students`),students);
     if(Object.keys(roster).length) await set(ref(_db,`hub:${hid}/roster`),roster); else await remove(ref(_db,`hub:${hid}/roster`));
     if(classes.length) await set(ref(_db,`hub:${hid}/classes`),classes); else await remove(ref(_db,`hub:${hid}/classes`));
@@ -661,6 +664,7 @@ function Setup({onComplete,hub,hid,staff,autoStudents,onBack,jk}){
     const d={teacherName:name.trim(),subject,date,startTime:start,endTime:end,duration:dur,slots,students,sid,...(hid?{hid}:{}),...(jk?{jk}:{})};
     try{ await db.createSession(d,key); if(hid) await db.joinHub(hid,d,staff?arr(staff.classes):null,staff?.role); }
     catch(e){ console.error(e); alert("לא הצלחנו לשמור. בדקי חיבור לאינטרנט ונסי שוב."); setSaving(false); return; }
+    if(hid&&jk&&staff){ try{ await db.saveTeacherKey(hid,jk,staff.id,sid,key); }catch(e){ console.error(e); } }
     onComplete({...d,adminKey:key});
     setSaving(false);
   };
@@ -1062,7 +1066,7 @@ function HubStaffCard({hid,staff,classes}){
   );
 }
 
-function StaffLogin({hid,hub,staff,onPick}){
+function StaffLogin({hid,hub,staff,onPick,jk}){
   const [ph,setPh]=useState(""); const [code,setCode]=useState(""); const [err,setErr]=useState(""); const [busy,setBusy]=useState(false); const [fails,setFails]=useState(0);
   const go=async()=>{
     setErr(""); setBusy(true);
@@ -1070,7 +1074,11 @@ function StaffLogin({hid,hub,staff,onPick}){
       const h=await phoneHash(ph); const t=h?staff.find(x=>x.ph===h):null;
       const okCode=!hub.codeHash||(await codeHash(hid,code))===hub.codeHash;
       if(!t||!okCode){ setFails(f=>f+1); setErr("הפרטים לא נמצאו. בדקו את הטלפון והקוד, או פנו למנהל/ת."); }
-      else if(t.sid){ setErr("כבר פתחת לוח. היכנסו מהקישור האישי שקיבלתם אז (נשמר אצלכם ביומן/בוואטסאפ). אם אבד, פנו למנהל/ת."); }
+      else if(t.sid){
+        const tk=jk?await db.getTeacherKey(hid,jk,t.id):null;
+        if(tk&&tk.sid&&tk.key){ window.location.href=`${window.location.href.split("?")[0]}?admin=${tk.sid}&k=${tk.key}`; return; }
+        setErr("כבר פתחת לוח, אבל אין לנו קישור שמור. היכנסו מהקישור האישי שקיבלתם, או פנו למנהל/ת.");
+      }
       else onPick(t);
     }catch(e){ console.error(e); setErr("משהו השתבש, נסו שוב."); }
     setBusy(false);
@@ -1641,7 +1649,7 @@ export default function App(){
     if(urlHubAdmin) return <HubAdmin hid={urlHubAdmin} hkey={urlKey} hub={H.hub} priv={H.priv} teachers={H.teachers} staff={H.staff}/>;
     if(urlJoin){
       if(newData) return <SaveLinks data={newData} sessionId={newData.sid} adminKey={newData.adminKey} onDone={handleSaveDone}/>;
-      if(H.staff.length>0&&!staffPick) return H.staff.some(t=>t.ph)?<StaffLogin hid={urlJoin} hub={H.hub} staff={H.staff} onPick={setStaffPick}/>:<StaffPick hub={H.hub} staff={H.staff} onPick={setStaffPick}/>;
+      if(H.staff.length>0&&!staffPick) return H.staff.some(t=>t.ph)?<StaffLogin hid={urlJoin} jk={urlJ} hub={H.hub} staff={H.staff} onPick={setStaffPick}/>:<StaffPick hub={H.hub} staff={H.staff} onPick={setStaffPick}/>;
       if(staffPick&&autoSt===undefined) return <Center icon="📋" title="טוען את התלמידים שלך..."/>;
       return <Setup hub={H.hub} hid={urlJoin} staff={staffPick} autoStudents={autoSt||null} jk={urlJ} onBack={staffPick?()=>{ setStaffPick(null); setAutoSt(undefined); }:null} onComplete={handleSetupComplete}/>;
     }
