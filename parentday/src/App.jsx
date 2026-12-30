@@ -1378,10 +1378,10 @@ function Dashboard({data,sessionId,adminKey}){
                         <input type="checkbox" checked={on} onChange={e=>setInv([st.id],e.target.checked)} style={{width:20,height:20,accentColor:C.primary}}/>
                         <div style={{flex:1,minWidth:0}}>
                           <div style={{fontWeight:700,fontSize:14,color:C.primary}}>{st.name}{st.class?<span style={{fontWeight:400,color:C.muted}}> · {st.class}</span>:null}</div>
-                          {ph&&<div style={{fontSize:12,color:C.muted}}>{ph}</div>}
+                          {ph&&<div style={{fontSize:12,color:C.muted}}>{[...new Set([...(st.phones||[]),st.phone].filter(Boolean))].slice(0,2).join(" · ")}</div>}
                         </div>
                         {data.hid&&<button title="המלצה לשיחה אצל מורה נוספת" onClick={()=>setRecSt(st)} style={{background:"white",border:`1px solid ${C.border}`,borderRadius:8,padding:"4px 8px",fontSize:12,cursor:"pointer",fontFamily:"inherit",color:C.primary,fontWeight:700,whiteSpace:"nowrap"}}>📌 המלצה</button>}
-                        {isReg?<Tag color={C.accent}>✓ {slot?.start}</Tag>:on&&ph?<a href={`https://wa.me/${toIntl(ph)}?text=${encodeURIComponent(wmsg)}`} target="_blank" rel="noopener noreferrer" style={{background:"#25D366",color:"white",borderRadius:8,padding:"5px 11px",fontSize:13,fontWeight:700,textDecoration:"none",whiteSpace:"nowrap"}}>📱 הזמנה</a>:on?<Tag color={C.muted}>אין טלפון</Tag>:null}
+                        {isReg?<Tag color={C.accent}>✓ {slot?.start}</Tag>:on&&ph?<span style={{display:"flex",gap:4}}>{(()=>{ const all=[...new Set([...(st.phones||[]),st.phone].filter(Boolean))].slice(0,2); return all.map((p2,i2)=><a key={i2} href={`https://wa.me/${toIntl(p2)}?text=${encodeURIComponent(wmsg)}`} target="_blank" rel="noopener noreferrer" style={{background:"#25D366",color:"white",borderRadius:8,padding:"5px 9px",fontSize:12,fontWeight:700,textDecoration:"none",whiteSpace:"nowrap"}}>📱 {all.length>1?`הורה ${i2+1}`:"הזמנה"}</a>); })()}</span>:on?<Tag color={C.muted}>אין טלפון</Tag>:null}
                       </div>
                     );
                   })}
