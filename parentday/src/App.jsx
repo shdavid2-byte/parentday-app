@@ -106,6 +106,13 @@ const studentPhones = st => st.phones||(st.phone?[st.phone]:[]);
 function parseRosterRows(rows){
   const cell=c=>String(c==null?"":c).trim();
   const hi=rows.findIndex(r=>r.some(c=>cell(c)==="שם מלא")&&r.some(c=>cell(c)==="כיתה"));
+  const hf=rows.findIndex(r=>r.some(c=>/^שם\s*פרטי$/.test(cell(c)))&&r.some(c=>/^שם\s*משפחה$/.test(cell(c)))&&r.some(c=>cell(c)==="כיתה"));
+  if(hi<0&&hf>=0){
+    const H=rows[hf].map(cell); const iF=H.findIndex(h=>/^שם\s*פרטי$/.test(h)), iL=H.findIndex(h=>/^שם\s*משפחה$/.test(h)), iCls=H.indexOf("כיתה");
+    const pcols=H.map((h,i)=>/טלפון|נייד/.test(h)?i:-1).filter(i=>i>=0);
+    return rows.slice(hf+1).map((r,k)=>{ const name=(cell(r[iF])+" "+cell(r[iL])).trim(); if(!name) return null;
+      return {id:"r"+k,name,class:cell(r[iCls]),phones:[...new Set(pcols.flatMap(i=>splitPhones(r[i])))],parent:""}; }).filter(Boolean);
+  }
   if(hi>=0){
     const H=rows[hi].map(cell);
     const iName=H.indexOf("שם מלא"), iCls=H.indexOf("כיתה"), iFirst=H.indexOf("שם פרטי הורה 1");
@@ -135,8 +142,8 @@ function parseStaffRows(rows){
   const hi=rows.findIndex(r=>r.some(c=>/^שם/.test(cell(c)))&&r.some(c=>/כיתה|כיתות|שכבה/.test(cell(c))));
   if(hi>=0){
     const H=rows[hi].map(cell);
-    const iN=H.findIndex(h=>/^שם/.test(h)), iR=H.findIndex(h=>/תפקיד|סוג/.test(h)), iS=H.findIndex(h=>/מקצוע/.test(h)), iC=H.findIndex(h=>/כיתה|כיתות|שכבה/.test(h)), iP=H.findIndex(h=>/טלפון|נייד|פלאפון|סלולר/.test(h));
-    return rows.slice(hi+1).map(r=>{ const name=cell(r[iN]); if(!name) return null; return mk(name,iR>=0?cell(r[iR]):"",iS>=0?cell(r[iS]):"",iC>=0?clsOf(r[iC]):[],iP>=0?cell(r[iP]):""); }).filter(Boolean);
+    const iF=H.findIndex(h=>/^שם\s*פרטי/.test(h)), iL=H.findIndex(h=>/^שם\s*(משפחה|family)/.test(h)); const iN=iF>=0?iF:H.findIndex(h=>/^שם/.test(h)), iR=H.findIndex(h=>/תפקיד|סוג/.test(h)), iS=H.findIndex(h=>/מקצוע/.test(h)), iC=H.findIndex(h=>/כיתה|כיתות|שכבה/.test(h)), iP=H.findIndex(h=>/טלפון|נייד|פלאפון|סלולר/.test(h));
+    return rows.slice(hi+1).map(r=>{ const name=(cell(r[iN])+(iF>=0&&iL>=0?" "+cell(r[iL]):"")).trim(); if(!name) return null; return mk(name,iR>=0?cell(r[iR]):"",iS>=0?cell(r[iS]):"",iC>=0?clsOf(r[iC]):[],iP>=0?cell(r[iP]):""); }).filter(Boolean);
   }
   return rows.map(r=>{ const t0=r.map(cell); if(!t0[0]) return null;
     const pi=t0.findIndex((x,i)=>i>0&&x.replace(/\D/g,"").length>=9); const phone=pi>=0?t0[pi]:""; const t=t0.filter((_,i)=>i!==pi);
@@ -244,16 +251,18 @@ const db = {
       await Promise.all(arr(ps.val().slots).map(async sl=>{
         if(!sl.taken) return;
         const b=await get(ref(_db,`book:${t.sid}:${sl.id}`)); const bk=b.exists()?b.val().booking:null;
-        if(bk) out.push({sid:t.sid,teacher:t.name,subject:t.subject,slotId:sl.id,start:sl.start,end:sl.end,booking:bk});
+        if(bk) out.push({sid:t.sid,teacher:t.name,subject:t.subject,slotId:sl.id,start:sl.start,end:sl.end,booking:bk,status:b.val().status||null,note:b.val().note||""});
       }));
     }));
     return out;
   },
   async cancelMine(sid,slotId){
     const ps=await get(ref(_db,`session:${sid}`)); if(!ps.exists()) return;
-    const idx=arr(ps.val().slots).findIndex(x=>x.id===slotId); if(idx<0) return;
+    const sl=arr(ps.val().slots); const idx=sl.findIndex(x=>x.id===slotId); if(idx<0) return;
+    const bm=await get(ref(_db,`book:${sid}:${slotId}`)); const conts=bm.exists()?arr(bm.val().booking&&bm.val().booking.conts):[];
     await remove(ref(_db,`book:${sid}:${slotId}`));
     await set(ref(_db,`session:${sid}/slots/${idx}/taken`),false);
+    for(const cid of conts){ const ci=sl.findIndex(x=>x.id===cid); if(ci>=0){ await remove(ref(_db,`book:${sid}:${cid}`)); await set(ref(_db,`session:${sid}/slots/${ci}/taken`),false); } }
   },
   async isInvited(sid,hashes){
     try{ const s=await get(ref(_db,`invite:${sid}`)); const hs=[].concat(hashes).filter(Boolean); return s.exists()&&hs.some(h=>arr(s.val().h).includes(h)||arr(s.val().rh).includes(h)); }catch(e){ return false; }
@@ -270,6 +279,11 @@ const db = {
     });
     if(JSON.stringify(newD.students||[])!==JSON.stringify(oldD.students||[])) jobs.push(set(ref(_db,`private:${sid}:${key}/students`),newD.students||[]));
     await Promise.all(jobs);
+  },
+  async extendDay(sid,newEnd){ await set(ref(_db,`session:${sid}/endTime`),newEnd); },
+  async renameTeacher(sid,hid,name,subject){
+    await set(ref(_db,`session:${sid}/teacherName`),name); await set(ref(_db,`session:${sid}/subject`),subject||"");
+    if(hid){ await set(ref(_db,`hub:${hid}/teachers/${sid}/name`),name); await set(ref(_db,`hub:${hid}/teachers/${sid}/subject`),subject||""); }
   },
   // Parent books: atomic claim of the slot. Only one parent can win.
   async book(sid,pub,slotId,booking){
@@ -331,7 +345,7 @@ const exportHubReport = async (hub,teachers,staff,students,scope={type:"school"}
   const all=[["מורה","שעה","שם ההורה","טלפון","שם התלמיד/ה","כיתה","סטטוס","הערת המורה"]];
   const regPhones=new Set(), regKids=new Set();
   for(const {t,slots} of rep){
-    const bk=slots.filter(x=>x.taken&&x.booking&&inScope((stOf(x.booking)||{}).class));
+    const bk=slots.filter(x=>x.taken&&x.booking&&!x.booking.cont&&inScope((stOf(x.booking)||{}).class));
     const free=scope.type==="school"?slots.filter(x=>x.type!=="break"&&!x.taken).length:"";
     if(scope.type!=="school"&&!bk.length) continue;
     const c=k=>bk.filter(x=>x.status===k).length, pend=bk.filter(x=>!x.status||x.status==="changed").length;
@@ -366,8 +380,9 @@ const printSchedule = (data) => {
   const esc=x=>String(x==null?"":x).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
   const SL={arrived:"השיחה התקיימה",cancelled:"בוטלה",noshow:"לא התקיימה"};
   const slots=[...data.slots].sort((a,b)=>toMin(a.start)-toMin(b.start));
-  const booked=slots.filter(x=>x.booking).length;
+  const booked=slots.filter(x=>x.booking&&!x.booking.cont).length;
   const rows=slots.map(x=>{
+    if(x.booking&&x.booking.cont) return `<tr class="fr"><td>${x.start}–${x.end}</td><td colspan="4">↳ המשך השיחה</td></tr>`;
     if(x.type==="break") return `<tr class="br"><td>${x.start}–${x.end}</td><td colspan="4">☕ הפסקה</td></tr>`;
     if(!x.booking) return `<tr class="fr"><td>${x.start}–${x.end}</td><td colspan="4">פנוי</td></tr>`;
     return `<tr><td>${x.start}–${x.end}</td><td><b>${esc(x.booking.childName)}</b></td><td>${esc(x.booking.parentName)}<br><span class="ph">${esc(x.booking.phone)}</span></td><td class="ck">${x.status?esc(SL[x.status]||""):"☐ התקיימה &nbsp; ☐ לא"}</td><td class="nt">${esc(x.note)}</td></tr>`;
@@ -400,9 +415,10 @@ const exportXLSX = async (data) => {
   data.slots.forEach(s=>{
     if(s.type==="break"){rows1.push([s.start,s.end,"—הפסקה—","","","",""]);return;}
     if(!s.booking){rows1.push([s.start,s.end,"פנוי","","","",""]);return;}
+    if(s.booking.cont){rows1.push([s.start,s.end,"↳ המשך שיחה","","","",""]);return;}
     rows1.push([s.start,s.end,s.booking.parentName,s.booking.childName,s.booking.phone||"",statusLabel[s.status]||"נרשם/ה",s.note||""]);
   });
-  const booked=data.slots.filter(s=>s.booking).length;
+  const booked=data.slots.filter(s=>s.booking&&!s.booking.cont).length;
   const arrived=data.slots.filter(s=>s.status==="arrived").length;
   const cancelled=data.slots.filter(s=>s.status==="cancelled").length;
   const noshow=data.slots.filter(s=>s.status==="noshow").length;
@@ -1165,29 +1181,47 @@ function RecModal({data,sessionId,st,onClose}){
 
 function Dashboard({data,sessionId,adminKey}){
   const [tab,setTab]=useState("schedule");
-  const [rq,setRq]=useState(""); const [rc,setRc]=useState("");
+  const [others,setOthers]=useState([]); const [othBusy,setOthBusy]=useState(false);
+  const loadOthers=async()=>{ if(!data.hid) return; setOthBusy(true); try{ const ts=(await db.getHubTeachers(data.hid)).filter(t=>t.sid!==sessionId); const r=await db.scanBookings(ts); setOthers(r.filter(x=>!x.booking.cont)); }catch(e){ console.error(e); } setOthBusy(false); };
+  useEffect(()=>{ if(tab==="roster") loadOthers(); },[tab]);
+  const elsewhere=st=>others.filter(o=>nameKey(o.booking.childName)===nameKey(st.name)||studentPhones(st).some(p=>normPhone(p)&&normPhone(p)===normPhone(o.booking.phone))).sort((a,b)=>a.start.localeCompare(b.start));
+  const [rq,setRq]=useState(""); const [rc,setRc]=useState(""); const [rg,setRg]=useState("");
   const [syncMsg,setSyncMsg]=useState(""); const [addF,setAddF]=useState(null);
   const [activeSlot,setActiveSlot]=useState(null);
-  const [manSlot,setManSlot]=useState(null); const [manF,setManF]=useState({parentName:"",phone:"",childName:""}); const [manBusy,setManBusy]=useState(false);
+  const [manSlot,setManSlot]=useState(null); const [manF,setManF]=useState({parentName:"",phone:"",childName:"",span:1}); const [manBusy,setManBusy]=useState(false);
   const [recSt,setRecSt]=useState(null); const [recs,setRecs]=useState([]);
   useEffect(()=>onValue(ref(_db,`invite:${sessionId}/recs`),sn=>setRecs(sn.exists()?Object.values(sn.val()):[]),()=>{}),[sessionId]);
   const [shareOpen,setShareOpen]=useState(false);
   const [remindOpen,setRemindOpen]=useState(false);
   const [delayOpen,setDelayOpen]=useState(false);
+  const [nameEd,setNameEd]=useState(null);
+  const [extOpen,setExtOpen]=useState(false); const [extEnd,setExtEnd]=useState("");
   const [exporting,setExporting]=useState(false);
 
   const save=async(nd)=>{ try{ await db.saveChanges(sessionId,adminKey,data,nd); }catch(e){ console.error(e); alert("השמירה נכשלה, נסי שוב."); } };
   const toggleBreak=async(id)=>{ const slots=data.slots.map(s=>s.id!==id?s:{...s,type:s.type==="break"?"free":"break",booking:null,status:null,note:""}); await save({...data,slots}); };
-  const cancelSlot=async(id)=>{ const slots=data.slots.map(s=>s.id!==id?s:{...s,booking:null,type:"free",status:null,note:""}); await save({...data,slots}); };
+  const cancelSlot=async(id)=>{ const slots=data.slots.map(s=>(s.id===id||(s.booking&&s.booking.cont===id))?{...s,booking:null,type:"free",status:null,note:""}:s); await save({...data,slots}); };
+  // next slot after a call (and its continuations) if it's free
+  const nextFreeAfter=(id)=>{ const i=data.slots.findIndex(s=>s.id===id); let last=i; data.slots.forEach((s,k)=>{ if(s.booking&&s.booking.cont===id&&k>last) last=k; }); const nx=data.slots[last+1]; return nx&&nx.type==="free"&&!nx.booking?nx:null; };
+  const extendSlot=async(id)=>{
+    const nx=nextFreeAfter(id); if(!nx){ alert("השעה הבאה תפוסה או סגורה, אי אפשר להאריך."); return; }
+    const slots=data.slots.map(s=>{
+      if(s.id===nx.id) return {...s,type:"booked",booking:{parentName:data.slots.find(x=>x.id===id).booking.parentName,phone:data.slots.find(x=>x.id===id).booking.phone||"",childName:data.slots.find(x=>x.id===id).booking.childName,cont:id},status:null,note:""};
+      if(s.id===id) return {...s,booking:{...s.booking,conts:[...arr(s.booking.conts),nx.id]}};
+      return s;
+    });
+    await save({...data,slots});
+  };
   const handleSlotSave=async({status,note,moveTo})=>{
     let slots=[...data.slots];
+    if(moveTo) slots=slots.map(s=>s.booking&&s.booking.cont===activeSlot.id?{...s,booking:null,type:"free",status:null,note:""}:s);
     const idx=slots.findIndex(s=>s.id===activeSlot.id);
     if(moveTo){ const ti=slots.findIndex(s=>s.id===moveTo); slots[ti]={...slots[ti],booking:slots[idx].booking,type:"booked",status:"changed",note:"שונה שעה"}; slots[idx]={...slots[idx],booking:null,type:"free",status:null,note:""}; }
     else slots[idx]={...slots[idx],status,note};
     await save({...data,slots}); setActiveSlot(null);
   };
 
-  const booked=data.slots.filter(s=>s.booking);
+  const booked=data.slots.filter(s=>s.booking&&!s.booking.cont);
   const arrived=data.slots.filter(s=>s.status==="arrived");
   const cancelled=data.slots.filter(s=>s.status==="cancelled");
   const noshow=data.slots.filter(s=>s.status==="noshow");
@@ -1196,7 +1230,11 @@ function Dashboard({data,sessionId,adminKey}){
   const regNames=booked.map(s=>s.booking.childName.trim().toLowerCase());
   const unregistered=(data.students||[]).filter(s=>s.inv!==false&&!kidBooked(s,data.slots));
   const rClasses=[...new Set((data.students||[]).map(x=>x.class).filter(Boolean))].sort();
-  const shown=(data.students||[]).filter(x=>(!rc||x.class===rc)&&(!rq.trim()||x.name.includes(rq.trim())));
+  const rGrades=[...new Set(rClasses.map(gradeOf))]; const needGrade=rGrades.length>1;
+  const classesShown=needGrade?rClasses.filter(c=>gradeOf(c)===rg):rClasses;
+  const effRc=rc||((!needGrade||rg)&&classesShown.length===1&&rClasses.length>1?classesShown[0]:"");
+  const needPick=rClasses.length>1&&!effRc&&!rq.trim();
+  const shown=(data.students||[]).filter(x=>(!effRc||x.class===effRc)&&(!rq.trim()||x.name.includes(rq.trim())));
   const rlink=data.hid?`${window.location.href.split("?")[0]}?h=${data.hid}`:`${window.location.href.split("?")[0]}?s=${sessionId}`;
   const sync=async(silent)=>{
     if(!data.hid||!data.jk) return;
@@ -1224,10 +1262,21 @@ function Dashboard({data,sessionId,adminKey}){
 
   return(
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:"'Heebo','Arial Hebrew',Arial,sans-serif",direction:"rtl",color:C.text}}>
+      {nameEd&&<div style={{position:"fixed",inset:0,background:"#0008",zIndex:300,display:"flex",alignItems:"center",justifyContent:"center",padding:16}} onClick={()=>setNameEd(null)}>
+        <div style={{background:"white",borderRadius:16,padding:20,width:"100%",maxWidth:380,direction:"rtl"}} onClick={e=>e.stopPropagation()}>
+          <div style={{fontWeight:800,fontSize:17,marginBottom:12}}>✏️ עריכת שם</div>
+          <input style={{...iStyle,marginBottom:8}} placeholder="שם מלא (פרטי ומשפחה)" value={nameEd.name} onChange={e=>setNameEd({...nameEd,name:e.target.value})}/>
+          <input style={{...iStyle,marginBottom:12}} placeholder="מקצוע / תפקיד (אפשר להשאיר ריק)" value={nameEd.subject} onChange={e=>setNameEd({...nameEd,subject:e.target.value})}/>
+          <div style={{display:"flex",gap:8}}>
+            <Btn full disabled={!nameEd.name.trim()} onClick={async()=>{ try{ await db.renameTeacher(sessionId,data.hid,nameEd.name.trim(),nameEd.subject.trim()); setNameEd(null); }catch(e){ alert("השמירה נכשלה."); } }}>שמירה</Btn>
+            <Btn ghost onClick={()=>setNameEd(null)}>ביטול</Btn>
+          </div>
+        </div>
+      </div>}
       <div style={{background:C.primary,position:"sticky",top:0,zIndex:100,boxShadow:"0 2px 12px #0004"}}>
         <div style={{maxWidth:620,margin:"0 auto",padding:"12px 16px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
           <div>
-            <h1 style={{color:"white",margin:0,fontSize:16,fontWeight:800}}>📅 {data.teacherName}{data.subject?` · ${data.subject}`:""}</h1>
+            <h1 style={{color:"white",margin:0,fontSize:16,fontWeight:800}}>📅 {data.teacherName}{data.subject?` · ${data.subject}`:""} <span onClick={()=>setNameEd({name:data.teacherName,subject:data.subject||""})} style={{cursor:"pointer",fontSize:13}} title="עריכת שם">✏️</span></h1>
             <div style={{color:"#D8E2FF",fontSize:12,marginTop:1}}>{fmtDate(data.date)}</div>
           </div>
           <div style={{display:"flex",gap:7}}>
@@ -1268,30 +1317,50 @@ function Dashboard({data,sessionId,adminKey}){
         {tab==="schedule"&&(
           <div style={{display:"flex",flexDirection:"column",gap:7}}>
             {data.slots.map(sl=>{
-              const isBooked=!!sl.booking,isBreak=sl.type==="break";
+              const isBooked=!!sl.booking,isBreak=sl.type==="break",isCont=!!(sl.booking&&sl.booking.cont);
               const ss=sl.status?slotStyle[sl.status]:null;
               let bg=C.card,border=C.border;
               if(isBreak){bg="#F3EFF9";border=C.purple;}
               else if(ss){bg=ss.bg;border=ss.border;}
               else if(isBooked){bg="#F0F7FF";border="#90BEE8";}
               return(
-                <div key={sl.id} style={{display:"flex",alignItems:"center",gap:10,padding:"11px 14px",borderRadius:10,border:`1.5px solid ${border}`,background:bg,cursor:isBooked?"pointer":"default",transition:"all .15s"}} onClick={()=>isBooked&&setActiveSlot(sl)}>
+                <div key={sl.id} style={{display:"flex",alignItems:"center",gap:10,padding:"11px 14px",borderRadius:10,border:`1.5px solid ${border}`,background:bg,cursor:isBooked&&!isCont?"pointer":"default",transition:"all .15s",marginRight:isCont?14:0}} onClick={()=>isBooked&&!isCont&&setActiveSlot(sl)}>
                   <span style={{fontWeight:700,fontSize:13,direction:"ltr",whiteSpace:"nowrap",minWidth:100}}>{sl.start} – {sl.end}</span>
                   <div style={{flex:1,minWidth:0}}>
-                    {isBooked&&<div><span style={{fontWeight:700,fontSize:14,color:C.primary}}>{sl.booking.parentName}</span><span style={{color:C.muted,fontSize:13}}> · {sl.booking.childName}</span></div>}
+                    {isCont&&<span style={{fontSize:13,color:C.muted}}>↳ המשך שיחה · {sl.booking.childName}</span>}
+                    {isBooked&&!isCont&&<div><span style={{fontWeight:700,fontSize:14,color:C.primary}}>{sl.booking.parentName}</span><span style={{color:C.muted,fontSize:13}}> · {sl.booking.childName}</span></div>}
                     {isBreak&&<span style={{fontSize:13,color:C.purple,fontWeight:600}}>☕ הפסקה</span>}
                     {!isBooked&&!isBreak&&<span style={{fontSize:13,color:C.muted}}>פנוי</span>}
                   </div>
                   <div style={{display:"flex",gap:6,alignItems:"center"}}>
                     {ss&&<Tag color={ss.tag.color}>{ss.tag.label}</Tag>}
                     {sl.note&&<span title={sl.note} style={{fontSize:14,cursor:"help"}}>📝</span>}
-                    {!isBooked&&!isBreak&&<button title="הוספת שיחה ידנית" onClick={e=>{e.stopPropagation();setManF({parentName:"",phone:"",childName:""});setManSlot(sl);}} style={{background:C.accent+"18",color:C.accent,border:`1px solid ${C.accent}44`,borderRadius:7,width:28,height:28,cursor:"pointer",fontWeight:800,fontSize:15,fontFamily:"inherit"}}>+</button>}
+                    {!isBooked&&!isBreak&&<button title="הוספת שיחה ידנית" onClick={e=>{e.stopPropagation();setManF({parentName:"",phone:"",childName:"",span:1});setManSlot(sl);}} style={{background:C.accent+"18",color:C.accent,border:`1px solid ${C.accent}44`,borderRadius:7,width:28,height:28,cursor:"pointer",fontWeight:800,fontSize:15,fontFamily:"inherit"}}>+</button>}
                     {!isBooked&&<button onClick={e=>{e.stopPropagation();toggleBreak(sl.id);}} style={{background:isBreak?C.accent+"22":C.purple+"18",color:isBreak?C.accent:C.purple,border:`1px solid ${isBreak?C.accent:C.purple}33`,borderRadius:7,width:28,height:28,cursor:"pointer",fontSize:14,fontFamily:"inherit"}}>{isBreak?"↺":"☕"}</button>}
-                    {isBooked&&<button onClick={e=>{e.stopPropagation();cancelSlot(sl.id);}} style={{background:C.danger+"18",color:C.danger,border:`1px solid ${C.danger}33`,borderRadius:7,width:28,height:28,cursor:"pointer",fontWeight:800,fontSize:12,fontFamily:"inherit"}}>✕</button>}
+                    {isBooked&&!isCont&&nextFreeAfter(sl.id)&&<button title="הארכת השיחה בשעה נוספת" onClick={e=>{e.stopPropagation();extendSlot(sl.id);}} style={{background:C.accent+"18",color:C.accent,border:`1px solid ${C.accent}44`,borderRadius:7,minWidth:28,height:28,cursor:"pointer",fontWeight:800,fontSize:13,fontFamily:"inherit",padding:"0 6px"}}>⏩</button>}
+                    {isBooked&&!isCont&&<button onClick={e=>{e.stopPropagation();cancelSlot(sl.id);}} style={{background:C.danger+"18",color:C.danger,border:`1px solid ${C.danger}33`,borderRadius:7,width:28,height:28,cursor:"pointer",fontWeight:800,fontSize:12,fontFamily:"inherit"}}>✕</button>}
                   </div>
                 </div>
               );
             })}
+            {!extOpen
+              ?<button onClick={()=>{ const last=data.slots[data.slots.length-1]; setExtEnd(last?fromMin(toMin(last.end)+(data.duration||10)*3):""); setExtOpen(true); }} style={{padding:"12px",borderRadius:10,border:`2px dashed ${C.accent}`,background:"white",color:C.accent,fontWeight:700,fontSize:14,cursor:"pointer",fontFamily:"inherit"}}>➕ הוספת שעות אחרי סוף היום</button>
+              :<div style={{padding:14,borderRadius:12,border:`1.5px solid ${C.accent}`,background:"white"}}>
+                <div style={{fontWeight:700,color:C.primary,marginBottom:4}}>עד איזו שעה להאריך?</div>
+                <div style={{fontSize:12,color:C.muted,marginBottom:8}}>היום מסתיים כרגע ב-{data.slots.length?data.slots[data.slots.length-1].end:data.endTime}. השעות החדשות יתווספו אחריו, בנות {data.duration||10} דקות.</div>
+                <input type="time" value={extEnd} onChange={e=>setExtEnd(e.target.value)} style={{...iStyle,marginBottom:10,direction:"ltr"}}/>
+                <div style={{display:"flex",gap:8}}>
+                  <Btn full disabled={!extEnd||!data.slots.length||toMin(extEnd)<=toMin(data.slots[data.slots.length-1].end)} onClick={async()=>{
+                    const last=data.slots[data.slots.length-1]; const dur=data.duration||10;
+                    const add=genSlots(last.end,extEnd,dur);
+                    if(!add.length){ alert("הטווח קצר מדי לשיחה אחת."); return; }
+                    await save({...data,slots:[...data.slots,...add]});
+                    try{ await db.extendDay(sessionId,add[add.length-1].end); }catch(e){ console.error(e); }
+                    setExtOpen(false);
+                  }}>הוספה</Btn>
+                  <Btn ghost onClick={()=>setExtOpen(false)}>ביטול</Btn>
+                </div>
+              </div>}
           </div>
         )}
 
@@ -1342,6 +1411,7 @@ function Dashboard({data,sessionId,adminKey}){
             <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10}}>
               <Btn sm ghost onClick={()=>setAddF({name:"",cls:"",phone:""})}>➕ הוספת תלמיד</Btn>
               {data.hid&&data.jk&&<Btn sm ghost onClick={()=>{ setSyncMsg(""); sync(false); }}>🔄 רענון מרשימת בית הספר</Btn>}
+              {data.hid&&<Btn sm ghost disabled={othBusy} onClick={loadOthers}>{othBusy?"⏳ טוען...":"📅 רענון שיחות אצל מורים אחרים"}</Btn>}
             </div>
             {recs.length>0&&<div style={{background:C.noshow,border:`1.5px solid ${C.warm}66`,borderRadius:12,padding:"10px 14px",marginBottom:12}}>
               <div style={{fontWeight:800,fontSize:14,color:C.primary,marginBottom:4}}>📌 הומלצו לשיחה אצלך ({recs.length})</div>
@@ -1361,14 +1431,24 @@ function Dashboard({data,sessionId,adminKey}){
                 <div style={{fontSize:12,color:C.muted,marginBottom:10}}>סמני ✓ ליד מי שאת רוצה להזמין. ההורה יראה ⭐ "הוזמנת" אצלך, ותוכלי לשלוח לו הזמנה בוואטסאפ.</div>
                 <div style={{display:"flex",gap:8,marginBottom:8,flexWrap:"wrap"}}>
                   <input style={{...iStyle,flex:1,minWidth:130}} placeholder="🔍 חיפוש שם..." value={rq} onChange={e=>setRq(e.target.value)}/>
-                  {rClasses.length>1&&<select style={{...iStyle,width:"auto"}} value={rc} onChange={e=>setRc(e.target.value)}><option value="">כל הכיתות</option>{rClasses.map(c=><option key={c} value={c}>{c}</option>)}</select>}
-                </div>
-                <div style={{display:"flex",gap:8,marginBottom:10}}>
+                  </div>
+                {rClasses.length>1&&<>
+                  {needGrade&&<div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
+                    <span style={{fontSize:12,color:C.muted,alignSelf:"center"}}>שכבה:</span>
+                    {rGrades.map(g=>{ const n=data.students.filter(x=>gradeOf(x.class)===g).length, on=rg===g; return <button key={g} onClick={()=>{ setRg(on?"":g); setRc(""); }} style={{padding:"6px 14px",borderRadius:20,border:`2px solid ${on?C.primary:C.border}`,background:on?C.primary:"white",color:on?"white":C.text,fontWeight:700,fontSize:14,cursor:"pointer",fontFamily:"inherit"}}>{g||"ללא"} <span style={{opacity:.7,fontWeight:500,fontSize:12}}>({n})</span></button>; })}
+                  </div>}
+                  {(!needGrade||rg)&&classesShown.length>1&&<div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}}>
+                    <span style={{fontSize:12,color:C.muted,alignSelf:"center"}}>כיתה:</span>
+                    {classesShown.map(c=>{ const n=data.students.filter(x=>x.class===c).length, on=effRc===c; return <button key={c} onClick={()=>setRc(on?"":c)} style={{padding:"6px 14px",borderRadius:20,border:`2px solid ${on?C.primary:C.border}`,background:on?C.primary:"white",color:on?"white":C.text,fontWeight:700,fontSize:14,cursor:"pointer",fontFamily:"inherit"}}>{c} <span style={{opacity:.7,fontWeight:500,fontSize:12}}>({n})</span></button>; })}
+                  </div>}
+                  {needPick&&<div style={{textAlign:"center",padding:"22px 12px",color:C.muted,fontSize:14,border:`1.5px dashed ${C.border}`,borderRadius:12}}>👆 {needGrade&&!rg?"בחרי שכבה, ואז כיתה, כדי לראות את התלמידים":"בחרי כיתה כדי לראות את התלמידים"}, או חפשי שם</div>}
+                </>}
+                {!needPick&&<div style={{display:"flex",gap:8,marginBottom:10}}>
                   <Btn sm ghost onClick={()=>setInv(shown.map(x=>x.id),true)}>סמני את כל המוצגים</Btn>
                   <Btn sm ghost onClick={()=>setInv(shown.map(x=>x.id),false)}>נקי</Btn>
-                </div>
+                </div>}
                 <div style={{display:"flex",flexDirection:"column",gap:6}}>
-                  {shown.map(st=>{
+                  {(needPick?[]:shown).map(st=>{
                     const isReg=kidBooked(st,data.slots);
                     const slot=isReg?data.slots.find(sl=>sl.booking&&(nameKey(sl.booking.childName)===nameKey(st.name)||studentPhones(st).some(p=>normPhone(p)&&normPhone(p)===normPhone(sl.booking.phone)))):null;
                     const on=st.inv!==false; const ph=(st.phones&&st.phones[0])||st.phone||"";
@@ -1379,6 +1459,7 @@ function Dashboard({data,sessionId,adminKey}){
                         <div style={{flex:1,minWidth:0}}>
                           <div style={{fontWeight:700,fontSize:14,color:C.primary}}>{st.name}{st.class?<span style={{fontWeight:400,color:C.muted}}> · {st.class}</span>:null}</div>
                           {ph&&<div style={{fontSize:12,color:C.muted}}>{[...new Set([...(st.phones||[]),st.phone].filter(Boolean))].slice(0,2).join(" · ")}</div>}
+                          {elsewhere(st).length>0&&<div style={{display:"flex",gap:4,flexWrap:"wrap",marginTop:3}}>{elsewhere(st).map((o,i)=><span key={i} style={{fontSize:11,background:C.light,color:C.primary,borderRadius:6,padding:"2px 7px",fontWeight:600}}>📅 {o.subject||o.teacher} · {o.start}</span>)}</div>}
                         </div>
                         {data.hid&&<button title="המלצה לשיחה אצל מורה נוספת" onClick={()=>setRecSt(st)} style={{background:"white",border:`1px solid ${C.border}`,borderRadius:8,padding:"4px 8px",fontSize:12,cursor:"pointer",fontFamily:"inherit",color:C.primary,fontWeight:700,whiteSpace:"nowrap"}}>📌 המלצה</button>}
                         {isReg?<Tag color={C.accent}>✓ {slot?.start}</Tag>:on&&ph?<span style={{display:"flex",gap:4}}>{(()=>{ const all=[...new Set([...(st.phones||[]),st.phone].filter(Boolean))].slice(0,2); return all.map((p2,i2)=><a key={i2} href={`https://wa.me/${toIntl(p2)}?text=${encodeURIComponent(wmsg)}`} target="_blank" rel="noopener noreferrer" style={{background:"#25D366",color:"white",borderRadius:8,padding:"5px 9px",fontSize:12,fontWeight:700,textDecoration:"none",whiteSpace:"nowrap"}}>📱 {all.length>1?`הורה ${i2+1}`:"הזמנה"}</a>); })()}</span>:on?<Tag color={C.muted}>אין טלפון</Tag>:null}
@@ -1401,11 +1482,19 @@ function Dashboard({data,sessionId,adminKey}){
           <input style={iStyle} placeholder="שם ההורה *" value={manF.parentName} onChange={e=>setManF({...manF,parentName:e.target.value})}/>
           <input style={iStyle} type="tel" placeholder="טלפון" value={manF.phone} onChange={e=>setManF({...manF,phone:e.target.value})}/>
           <input style={iStyle} placeholder="שם הילד/ה (וכיתה, אם רוצים) *" value={manF.childName} onChange={e=>setManF({...manF,childName:e.target.value})}/>
+          <div><Lbl>אורך השיחה</Lbl><div style={{display:"flex",gap:8}}>{[1,2,3].map(n=><button key={n} onClick={()=>setManF({...manF,span:n})} style={{flex:1,padding:"8px",borderRadius:10,border:`2px solid ${manF.span===n?C.primary:C.border}`,background:manF.span===n?C.primary:"white",color:manF.span===n?"white":C.text,fontWeight:700,fontSize:14,cursor:"pointer",fontFamily:"inherit"}}>{n===1?"רגילה":n===2?"כפולה":"משולשת"}</button>)}</div></div>
         </div>
         <div style={{display:"flex",gap:8}}>
           <Btn full disabled={manBusy||!manF.parentName.trim()||!manF.childName.trim()} onClick={async()=>{
             setManBusy(true);
-            try{ const r=await db.book(sessionId,{slots:data.slots},manSlot.id,{parentName:manF.parentName.trim(),phone:manF.phone.trim(),childName:manF.childName.trim()}); if(r==="ok") setManSlot(null); else alert("השעה כבר נתפסה. אפשר לבחור אחרת."); }
+            try{
+              const i0=data.slots.findIndex(x=>x.id===manSlot.id); const need=data.slots.slice(i0+1,i0+manF.span);
+              if(need.length<manF.span-1||need.some(x=>x.type!=="free"||x.booking)){ alert("אין מספיק שעות פנויות ברצף לשיחה ארוכה כזו."); setManBusy(false); return; }
+              const base={parentName:manF.parentName.trim(),phone:manF.phone.trim(),childName:manF.childName.trim()};
+              const r=await db.book(sessionId,{slots:data.slots},manSlot.id,{...base,...(need.length?{conts:need.map(x=>x.id)}:{})});
+              if(r==="ok"){ for(const x of need) await db.book(sessionId,{slots:data.slots},x.id,{...base,cont:manSlot.id}); setManSlot(null); }
+              else alert("השעה כבר נתפסה. אפשר לבחור אחרת.");
+            }
             catch(e){ console.error(e); alert("השמירה נכשלה."); }
             setManBusy(false);
           }}>{manBusy?"⏳ שומר...":"✓ הוספה ללוח"}</Btn>
@@ -1475,11 +1564,27 @@ function TeacherRow({t}){
   const live=useLive(t.sid,null);
   const slots=live.data?live.data.slots:[];
   const real=slots.filter(x=>x.type!=="break");
-  const booked=real.filter(x=>x.booking).length;
+  const booked=real.filter(x=>x.booking&&!x.booking.cont).length;
+  const [open,setOpen]=useState(false); const [rows,setRows]=useState(null);
+  const stLbl={arrived:"✅ התקיימה",cancelled:"❌ בוטלה",noshow:"⏳ לא התקיימה"};
+  const toggle=async()=>{ const o=!open; setOpen(o); if(o){ setRows(null); try{ const r=await db.scanBookings([t]); setRows(r.filter(x=>!x.booking.cont).sort((a,b)=>a.start.localeCompare(b.start))); }catch(e){ setRows([]); } } };
   return(
-    <div style={{display:"flex",alignItems:"center",gap:10,padding:"10px 14px",borderRadius:10,border:`1.5px solid ${C.border}`,background:C.card}}>
-      <div style={{flex:1}}><div style={{fontWeight:700,fontSize:14}}>{t.name}</div>{t.subject&&<div style={{fontSize:12,color:C.muted}}>{t.subject}</div>}</div>
-      <Tag color={C.accent}>{booked}/{real.length} נרשמו</Tag>
+    <div style={{borderRadius:10,border:`1.5px solid ${C.border}`,background:C.card}}>
+      <div style={{display:"flex",alignItems:"center",gap:10,padding:"10px 14px",cursor:"pointer"}} onClick={toggle}>
+        <div style={{flex:1}}><div style={{fontWeight:700,fontSize:14}}>{t.name}</div>{t.subject&&<div style={{fontSize:12,color:C.muted}}>{t.subject}</div>}</div>
+        <Tag color={C.accent}>{booked}/{real.length} נרשמו</Tag>
+        <span style={{color:C.muted,fontSize:12}}>{open?"▲":"📅 לוח"}</span>
+      </div>
+      {open&&<div style={{borderTop:`1px solid ${C.border}`,padding:"8px 14px 12px"}}>
+        {rows===null&&<div style={{color:C.muted,fontSize:13}}>⏳ טוען...</div>}
+        {rows&&rows.length===0&&<div style={{color:C.muted,fontSize:13}}>עדיין אין שיחות.</div>}
+        {rows&&rows.map(r=><div key={r.slotId} style={{display:"flex",gap:8,padding:"5px 0",fontSize:13,borderBottom:`1px dashed ${C.border}`,alignItems:"baseline"}}>
+          <b style={{color:C.primary,minWidth:90}}>{r.start}–{r.end}</b>
+          <span style={{flex:1}}>{r.booking.childName} <span style={{color:C.muted}}>· {r.booking.parentName}</span></span>
+          {r.status&&<span style={{fontSize:11}}>{stLbl[r.status]||""}</span>}
+        </div>)}
+        <div style={{fontSize:11,color:C.muted,marginTop:6}}>צפייה בלבד. הרשימה מתעדכנת בכל פתיחה.</div>
+      </div>}
     </div>
   );
 }
@@ -1641,7 +1746,7 @@ function HubParent({hub,teachers}){
           <Btn full disabled={!canNext||loadingMine} onClick={async()=>{
             try{ localStorage.setItem("pd_me_"+hub.name,JSON.stringify({parentName,phone,childName,pcls})); }catch(e){}
             setLoadingMine(true);
-            try{ const all=await db.scanBookings(teachers); const n=normPhone(phone); setMine(all.filter(r=>normPhone(r.booking.phone)===n).map(r=>({sid:r.sid,teacher:r.teacher,subject:r.subject,slotId:r.slotId,start:r.start,end:r.end}))); }catch(e){ console.error(e); }
+            try{ const all=await db.scanBookings(teachers); const n=normPhone(phone); setMine(all.filter(r=>!r.booking.cont&&normPhone(r.booking.phone)===n).map(r=>({sid:r.sid,teacher:r.teacher,subject:r.subject,slotId:r.slotId,start:r.start,end:r.end}))); }catch(e){ console.error(e); }
             setLoadingMine(false); setStep("list");
           }}>{loadingMine?"⏳ בודק...":"המשך →"}</Btn>
           <p style={{color:C.muted,fontSize:12,margin:"10px 0 0",textAlign:"center"}}>נרשמתם כבר? הקלידו את אותו טלפון ותראו את כל השעות שקבעתם.</p>
