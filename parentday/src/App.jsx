@@ -173,7 +173,7 @@ const db = {
   },
   async joinHub(hid,d,classes,role){
     const hashes=await inviteHashes(d.students);
-    await set(ref(_db,`invite:${d.sid}`),{h:hashes.length?hashes:["-"]});
+    await set(ref(_db,`invite:${d.sid}/h`),hashes.length?hashes:["-"]);
     await set(ref(_db,`hub:${hid}/teachers/${d.sid}`),{name:d.teacherName,subject:d.subject||"",role:role||"subject",classes:classes&&classes.length?classes:["*"]});
   },
   // new students added by the manager after this teacher joined: pull those of the teacher's classes into her list
@@ -189,9 +189,19 @@ const db = {
   // lets a staff member who logs in again (phone + code) get back to her own board
   async saveTeacherKey(hid,jk,staffId,sid,key){ await set(ref(_db,`private:${hid}:J:${jk}/tk/${staffId}`),{sid,key}); },
   async getTeacherKey(hid,jk,staffId){ try{ const s=await get(ref(_db,`private:${hid}:J:${jk}/tk/${staffId}`)); return s.exists()?s.val():null; }catch(e){ return null; } },
+  async getHubTeachers(hid){ const s=await get(ref(_db,`hub:${hid}/teachers`)); return s.exists()?Object.entries(s.val()).map(([sid,t])=>({sid,...t})):[]; },
+  // a teacher (e.g. homeroom) recommends that this student's parents also meet other teachers
+  async recommend(targets,st,by){
+    const hs=await inviteHashes([{...st,inv:true}]);
+    for(const sid of targets){
+      const cur=await get(ref(_db,`invite:${sid}/rh`)); const old=cur.exists()?arr(cur.val()):[];
+      await set(ref(_db,`invite:${sid}/rh`),[...new Set([...old,...hs])]);
+      await set(ref(_db,`invite:${sid}/recs/${st.id}`),{name:st.name,class:st.class||"",by});
+    }
+  },
   async setInvite(sid,students){
     const hashes=await inviteHashes(students);
-    await set(ref(_db,`invite:${sid}`),{h:hashes.length?hashes:["-"]});
+    await set(ref(_db,`invite:${sid}/h`),hashes.length?hashes:["-"]);
   },
   async setDelay(sid,min){
     if(min>0) await set(ref(_db,`session:${sid}/delay`),{min,at:Date.now()});
@@ -246,7 +256,7 @@ const db = {
     await set(ref(_db,`session:${sid}/slots/${idx}/taken`),false);
   },
   async isInvited(sid,hashes){
-    try{ const s=await get(ref(_db,`invite:${sid}`)); const hs=[].concat(hashes).filter(Boolean); return s.exists()&&hs.some(h=>arr(s.val().h).includes(h)); }catch(e){ return false; }
+    try{ const s=await get(ref(_db,`invite:${sid}`)); const hs=[].concat(hashes).filter(Boolean); return s.exists()&&hs.some(h=>arr(s.val().h).includes(h)||arr(s.val().rh).includes(h)); }catch(e){ return false; }
   },
   // Teacher saves: writes only what changed compared with what she sees, so parents' bookings are never overwritten.
   async saveChanges(sid,key,oldD,newD){
@@ -1122,11 +1132,45 @@ function StaffPick({hub,staff,onPick}){
 }
 
 // ── DASHBOARD ─────────────────────────────────────────────────────────────────
+function RecModal({data,sessionId,st,onClose}){
+  const [list,setList]=useState(null); const [sel,setSel]=useState([]); const [busy,setBusy]=useState(false); const [done,setDone]=useState(false);
+  useEffect(()=>{ db.getHubTeachers(data.hid).then(l=>setList(l.filter(t=>t.sid!==sessionId))).catch(()=>setList([])); },[]);
+  const toggle=sid=>setSel(x=>x.includes(sid)?x.filter(y=>y!==sid):[...x,sid]);
+  const link=`${window.location.href.split("?")[0]}?h=${data.hid}`;
+  const chosen=(list||[]).filter(t=>sel.includes(t.sid));
+  const ph=(st.phones&&st.phones[0])||st.phone||"";
+  const msg=`שלום 🙂 כאן ${data.teacherName}. מומלץ לתאם שיחה על ${st.name} גם עם: ${chosen.map(t=>t.name+(t.subject?` (${t.subject})`:"")).join(", ")}.\nלקביעת שעה: ${link}`;
+  const save=async()=>{ setBusy(true); try{ await db.recommend(sel,st,data.teacherName); setDone(true); }catch(e){ console.error(e); alert("השמירה נכשלה."); } setBusy(false); };
+  return(
+    <Modal onClose={onClose}>
+      <h3 style={{margin:"0 0 4px",color:C.primary}}>📌 המלצה לשיחה אצל מורה נוספת</h3>
+      <p style={{margin:"0 0 12px",color:C.muted,fontSize:13}}>{st.name}{st.class?` · ${st.class}`:""}: ההורה יראה ⭐ אצל המורים שתבחרי, והמורים יראו שהומלצה שיחה.</p>
+      {list===null?<div style={{color:C.muted}}>טוען מורים...</div>
+        :list.length===0?<div style={{color:C.muted,fontSize:13}}>עוד אין מורים אחרים שהצטרפו.</div>
+        :<div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:14,maxHeight:260,overflowY:"auto"}}>
+          {list.map(t=><label key={t.sid} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 12px",borderRadius:10,border:`1.5px solid ${sel.includes(t.sid)?C.primary:C.border}`,cursor:"pointer"}}>
+            <input type="checkbox" checked={sel.includes(t.sid)} onChange={()=>toggle(t.sid)} style={{width:18,height:18,accentColor:C.primary}}/>
+            <span style={{fontWeight:700,fontSize:14}}>{t.name}</span><span style={{fontSize:12,color:C.muted}}>{t.subject}</span>
+          </label>)}
+        </div>}
+      {!done?<div style={{display:"flex",gap:8}}><Btn full disabled={busy||!sel.length} onClick={save}>{busy?"⏳ שומר...":"✓ שמירת המלצה"}</Btn><Btn ghost onClick={onClose}>ביטול</Btn></div>
+        :<div>
+          <div style={{background:C.light,borderRadius:10,padding:"9px 12px",fontSize:14,color:C.primary,fontWeight:700,marginBottom:10}}>✓ נשמר! ההורה יראה ⭐ אצל {chosen.map(t=>t.name).join(", ")}</div>
+          {ph&&<a href={`https://wa.me/${toIntl(ph)}?text=${encodeURIComponent(msg)}`} target="_blank" rel="noopener noreferrer" style={{display:"block",textAlign:"center",background:"#25D366",color:"white",borderRadius:10,padding:"11px",fontWeight:800,textDecoration:"none",marginBottom:8}}>📱 שלחי להורה בוואטסאפ</a>}
+          <Btn ghost full onClick={onClose}>סגירה</Btn>
+        </div>}
+    </Modal>
+  );
+}
+
 function Dashboard({data,sessionId,adminKey}){
   const [tab,setTab]=useState("schedule");
   const [rq,setRq]=useState(""); const [rc,setRc]=useState("");
   const [syncMsg,setSyncMsg]=useState(""); const [addF,setAddF]=useState(null);
   const [activeSlot,setActiveSlot]=useState(null);
+  const [manSlot,setManSlot]=useState(null); const [manF,setManF]=useState({parentName:"",phone:"",childName:""}); const [manBusy,setManBusy]=useState(false);
+  const [recSt,setRecSt]=useState(null); const [recs,setRecs]=useState([]);
+  useEffect(()=>onValue(ref(_db,`invite:${sessionId}/recs`),sn=>setRecs(sn.exists()?Object.values(sn.val()):[]),()=>{}),[sessionId]);
   const [shareOpen,setShareOpen]=useState(false);
   const [remindOpen,setRemindOpen]=useState(false);
   const [delayOpen,setDelayOpen]=useState(false);
@@ -1241,6 +1285,7 @@ function Dashboard({data,sessionId,adminKey}){
                   <div style={{display:"flex",gap:6,alignItems:"center"}}>
                     {ss&&<Tag color={ss.tag.color}>{ss.tag.label}</Tag>}
                     {sl.note&&<span title={sl.note} style={{fontSize:14,cursor:"help"}}>📝</span>}
+                    {!isBooked&&!isBreak&&<button title="הוספת שיחה ידנית" onClick={e=>{e.stopPropagation();setManF({parentName:"",phone:"",childName:""});setManSlot(sl);}} style={{background:C.accent+"18",color:C.accent,border:`1px solid ${C.accent}44`,borderRadius:7,width:28,height:28,cursor:"pointer",fontWeight:800,fontSize:15,fontFamily:"inherit"}}>+</button>}
                     {!isBooked&&<button onClick={e=>{e.stopPropagation();toggleBreak(sl.id);}} style={{background:isBreak?C.accent+"22":C.purple+"18",color:isBreak?C.accent:C.purple,border:`1px solid ${isBreak?C.accent:C.purple}33`,borderRadius:7,width:28,height:28,cursor:"pointer",fontSize:14,fontFamily:"inherit"}}>{isBreak?"↺":"☕"}</button>}
                     {isBooked&&<button onClick={e=>{e.stopPropagation();cancelSlot(sl.id);}} style={{background:C.danger+"18",color:C.danger,border:`1px solid ${C.danger}33`,borderRadius:7,width:28,height:28,cursor:"pointer",fontWeight:800,fontSize:12,fontFamily:"inherit"}}>✕</button>}
                   </div>
@@ -1298,6 +1343,11 @@ function Dashboard({data,sessionId,adminKey}){
               <Btn sm ghost onClick={()=>setAddF({name:"",cls:"",phone:""})}>➕ הוספת תלמיד</Btn>
               {data.hid&&data.jk&&<Btn sm ghost onClick={()=>{ setSyncMsg(""); sync(false); }}>🔄 רענון מרשימת בית הספר</Btn>}
             </div>
+            {recs.length>0&&<div style={{background:C.noshow,border:`1.5px solid ${C.warm}66`,borderRadius:12,padding:"10px 14px",marginBottom:12}}>
+              <div style={{fontWeight:800,fontSize:14,color:C.primary,marginBottom:4}}>📌 הומלצו לשיחה אצלך ({recs.length})</div>
+              {recs.map((r,i)=><div key={i} style={{fontSize:13,color:C.text}}>{r.name}{r.class?` · ${r.class}`:""} <span style={{color:C.muted}}>· מומלץ/ת על ידי {r.by}</span></div>)}
+              <div style={{fontSize:11,color:C.muted,marginTop:4}}>המחנך/ת מזמינ/ה את ההורים, והם יראו ⭐ אצלך כשהם נכנסים.</div>
+            </div>}
             {syncMsg&&<div style={{background:C.light,borderRadius:9,padding:"7px 12px",fontSize:13,marginBottom:10,color:C.primary}}>{syncMsg}</div>}
             {addF&&<div style={{background:C.card,border:`1.5px solid ${C.border}`,borderRadius:12,padding:12,marginBottom:12,display:"flex",flexDirection:"column",gap:8}}>
               <input style={iStyle} placeholder="שם התלמיד/ה *" value={addF.name} onChange={e=>setAddF({...addF,name:e.target.value})}/>
@@ -1330,6 +1380,7 @@ function Dashboard({data,sessionId,adminKey}){
                           <div style={{fontWeight:700,fontSize:14,color:C.primary}}>{st.name}{st.class?<span style={{fontWeight:400,color:C.muted}}> · {st.class}</span>:null}</div>
                           {ph&&<div style={{fontSize:12,color:C.muted}}>{ph}</div>}
                         </div>
+                        {data.hid&&<button title="המלצה לשיחה אצל מורה נוספת" onClick={()=>setRecSt(st)} style={{background:"white",border:`1px solid ${C.border}`,borderRadius:8,padding:"4px 8px",fontSize:12,cursor:"pointer",fontFamily:"inherit",color:C.primary,fontWeight:700,whiteSpace:"nowrap"}}>📌 המלצה</button>}
                         {isReg?<Tag color={C.accent}>✓ {slot?.start}</Tag>:on&&ph?<a href={`https://wa.me/${toIntl(ph)}?text=${encodeURIComponent(wmsg)}`} target="_blank" rel="noopener noreferrer" style={{background:"#25D366",color:"white",borderRadius:8,padding:"5px 11px",fontSize:13,fontWeight:700,textDecoration:"none",whiteSpace:"nowrap"}}>📱 הזמנה</a>:on?<Tag color={C.muted}>אין טלפון</Tag>:null}
                       </div>
                     );
@@ -1343,6 +1394,25 @@ function Dashboard({data,sessionId,adminKey}){
 
       <Footer/>
       {activeSlot&&<SlotModal slot={activeSlot} allSlots={data.slots} onClose={()=>setActiveSlot(null)} onSave={handleSlotSave}/>}
+      {manSlot&&<Modal onClose={()=>setManSlot(null)}>
+        <h3 style={{margin:"0 0 4px",color:C.primary}}>➕ הוספת שיחה ידנית</h3>
+        <p style={{margin:"0 0 12px",color:C.muted,fontSize:13}}>שעה {manSlot.start}–{manSlot.end}. מתאים להורה שהתקשר, או מכיתה אחרת.</p>
+        <div style={{display:"flex",flexDirection:"column",gap:10,marginBottom:14}}>
+          <input style={iStyle} placeholder="שם ההורה *" value={manF.parentName} onChange={e=>setManF({...manF,parentName:e.target.value})}/>
+          <input style={iStyle} type="tel" placeholder="טלפון" value={manF.phone} onChange={e=>setManF({...manF,phone:e.target.value})}/>
+          <input style={iStyle} placeholder="שם הילד/ה (וכיתה, אם רוצים) *" value={manF.childName} onChange={e=>setManF({...manF,childName:e.target.value})}/>
+        </div>
+        <div style={{display:"flex",gap:8}}>
+          <Btn full disabled={manBusy||!manF.parentName.trim()||!manF.childName.trim()} onClick={async()=>{
+            setManBusy(true);
+            try{ const r=await db.book(sessionId,{slots:data.slots},manSlot.id,{parentName:manF.parentName.trim(),phone:manF.phone.trim(),childName:manF.childName.trim()}); if(r==="ok") setManSlot(null); else alert("השעה כבר נתפסה. אפשר לבחור אחרת."); }
+            catch(e){ console.error(e); alert("השמירה נכשלה."); }
+            setManBusy(false);
+          }}>{manBusy?"⏳ שומר...":"✓ הוספה ללוח"}</Btn>
+          <Btn ghost onClick={()=>setManSlot(null)}>ביטול</Btn>
+        </div>
+      </Modal>}
+      {recSt&&<RecModal data={data} sessionId={sessionId} st={recSt} onClose={()=>setRecSt(null)}/>}
       {shareOpen&&<ShareModal data={data} sessionId={sessionId} onClose={()=>setShareOpen(false)}/>}
       {delayOpen&&<DelayModal data={data} sessionId={sessionId} onClose={()=>setDelayOpen(false)}/>}
       {remindOpen&&<RemindersModal data={data} sessionId={sessionId} onClose={()=>setRemindOpen(false)}/>}
